@@ -161,6 +161,13 @@ application:
   # (or on global) ignore scoped markers and serve revoked access from cache
   # for up to the cache TTL. See docs/fga-sync-contract.md (Cache Behavior).
   invalidationMode: global
+  # accessCheck controls the lfx.access_check.request and
+  # lfx.access_check.read_tuples subscriptions. lfx-v2-indexer-service answers
+  # both in the same queue group; set enabled to false only once it does in
+  # this environment, or callers get no reply. Any value other than one that
+  # parses as false keeps the subscriptions.
+  accessCheck:
+    enabled: true
   # replicas is the number of pod replicas
   replicas: 1
   # terminationGracePeriodSeconds must exceed the worst-case shutdown budget:

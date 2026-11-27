@@ -443,7 +443,7 @@ func setAccessMutationRecoveryInterval(d time.Duration) func() {
 func TestCoreSubscriptionsExcludeMigratedAccessSubjects(t *testing.T) {
 	t.Parallel()
 
-	configs := queueSubscriptionConfigs(*setupService())
+	configs := queueSubscriptionConfigs(*setupService(), true)
 	subjects := make(map[string]bool, len(configs))
 	for _, config := range configs {
 		subjects[config.subject] = true

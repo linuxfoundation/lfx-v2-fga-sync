@@ -60,6 +60,8 @@ spec:
               value: "{{ .Values.application.useCache }}"
             - name: INVALIDATION_MODE
               value: "{{ .Values.application.invalidationMode }}"
+            - name: ACCESS_CHECK_ENABLED
+              value: "{{ .Values.application.accessCheck.enabled }}"
             {{- with .Values.application.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
