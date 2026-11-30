@@ -10,6 +10,7 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"regexp"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -50,7 +51,8 @@ const (
 	cacheOpConcurrency = 2 * cacheLookupConcurrency
 
 	// maxRelationKeyBytes caps an `object#relation@user` relation key. The cache
-	// key is "rel." plus its base32 encoding (at most 1,643 bytes), and a KV
+	// key is "rel.", the model ID and ".", then the relation key's base32
+	// encoding (at most 1,670 bytes), and a KV
 	// direct get or put carries the key in the NATS subject, which the server
 	// limits to its max_control_line (4,096 bytes by default); exceeding it
 	// closes the connection. OpenFGA's per-field limits count characters, so
@@ -62,15 +64,21 @@ var (
 	cacheHits      *expvar.Int
 	cacheStaleHits *expvar.Int
 	cacheMisses    *expvar.Int
-	// The key format and the last-invalidation marker semantics in this file are
-	// duplicated in lfx-v2-indexer-service/internal/infrastructure/fgacache/keys.go
-	// and natskv.go. While both services read or write the same cache they must
-	// stay identical. Change them in both repos and upgrade both services together.
+	// The key format (see cacheKey; it carries the authorization model ID) and the
+	// last-invalidation marker semantics in this file are duplicated in
+	// lfx-v2-indexer-service/internal/infrastructure/fgacache/keys.go and natskv.go.
+	// While both services read or write the same cache they must stay identical.
+	// Change them in both repos and upgrade both services together.
 	// fga-sync seeds without a guard only because its tuple writes never overlap
 	// (one consumer, MaxAckPending 1; see accessMutationConsumerConfig). Any other
 	// writer seeding this bucket concurrently must skip its seed when another
 	// invalidation lands during its write, as lfx-v2-indexer-service does.
 	cacheKeyEncoder = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+	// modelIDPattern is the ULID form the OpenFGA SDK accepts for an
+	// authorization model ID. A model ID is placed in the cache key, so it must
+	// also hold no "." or other character a NATS subject token cannot carry.
+	modelIDPattern = regexp.MustCompile(`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`)
 
 	// cacheWriteTimeout bounds one write-back or seed write to the shared cache.
 	// modelFollowUpDelay is derived from it.
@@ -152,6 +160,27 @@ type CacheLayer struct {
 	// announced. It is shared by every copy of the CacheLayer; nil means no
 	// fencing.
 	fence *modelFence
+	// modelID is the authorization model this replica checks against. Entries
+	// are keyed by it, because an answer under one model may be wrong under
+	// another; without a well-formed one no entry is read or written.
+	modelID string
+}
+
+// cacheKey returns the cache key of a relation key's answer under an
+// authorization model.
+func cacheKey(modelID, relationKey string) string {
+	return "rel." + modelID + "." + cacheKeyEncoder.EncodeToString([]byte(relationKey))
+}
+
+// wellFormedModelID reports whether modelID has the form of an OpenFGA
+// authorization model ID.
+func wellFormedModelID(modelID string) bool {
+	return modelIDPattern.MatchString(modelID)
+}
+
+// usesEntries reports whether this copy reads, writes back and seeds entries.
+func (c CacheLayer) usesEntries() bool {
+	return c.bucket != nil && wellFormedModelID(c.modelID)
 }
 
 // bucketRecovery binds the cache bucket on demand after it was missing at
@@ -200,7 +229,7 @@ func (c CacheLayer) withoutCacheUse() CacheLayer {
 	if c.bucket == nil {
 		return c
 	}
-	return CacheLayer{recovery: &bucketRecovery{bucket: c.bucket}}
+	return CacheLayer{recovery: &bucketRecovery{bucket: c.bucket}, modelID: c.modelID}
 }
 
 // invalidationBucket returns the bucket invalidate writes to, or nil when no
@@ -285,24 +314,22 @@ func (c CacheLayer) getLastInvalidation(ctx context.Context) (time.Time, error) 
 // lookupEntry checks the KV cache for a single tuple check item. It never
 // returns a Go error: a miss, a stale hit, or an unexpected KV error all
 // set needsCheck so the tuple is forwarded to OpenFGA instead of dropped.
-// A nil bucket is treated as a miss.
+// A nil bucket or a missing or malformed model ID is treated as a miss.
 func (c CacheLayer) lookupEntry(
 	ctx context.Context,
 	tuple ClientBatchCheckItem,
 	cutoff invalidationCutoff,
 ) cacheLookupOutcome {
-	if c.bucket == nil {
+	if !c.usesEntries() {
 		cacheMisses.Add(1)
 		return cacheLookupOutcome{kind: cacheOutcomeMiss, needsCheck: true}
 	}
 	relationKey := tuple.Object + "#" + tuple.Relation + "@" + tuple.User
-	// Encode relation using base32 without padding to conform to the allowed
-	// characters for NATS subjects.
-	cacheKey := "rel." + cacheKeyEncoder.EncodeToString([]byte(relationKey))
+	key := cacheKey(c.modelID, relationKey)
 	var entry jetstream.KeyValueEntry
 	var errCache error
 	if slotErr := withCacheOpSlot(ctx, func() {
-		entry, errCache = c.bucket.Get(ctx, cacheKey)
+		entry, errCache = c.bucket.Get(ctx, key)
 	}); slotErr != nil {
 		// The service-wide KV budget didn't free up before ctx was canceled;
 		// treat this the same as any other cache miss so the tuple falls
@@ -365,10 +392,10 @@ func (c CacheLayer) lookupEntry(
 // above, since every goroutine below is still awaited regardless of whether
 // it ran immediately or queued for a slot.
 //
-// It is a no-op when the bucket is nil; unlike invalidate, it never uses the
-// recovered bucket.
+// It is a no-op when the bucket is nil or the model ID is missing or
+// malformed; unlike invalidate, it never uses the recovered bucket.
 func (c CacheLayer) seedPositiveEntries(ctx context.Context, cacheKeys []string) {
-	if c.bucket == nil || len(cacheKeys) == 0 {
+	if !c.usesEntries() || len(cacheKeys) == 0 {
 		return
 	}
 	if c.fence.isBlocked() {
@@ -381,7 +408,7 @@ func (c CacheLayer) seedPositiveEntries(ctx context.Context, cacheKeys []string)
 	defer span.End()
 
 	var wg sync.WaitGroup
-	for _, cacheKey := range cacheKeys {
+	for _, key := range cacheKeys {
 		wg.Add(1)
 		go func(key string) {
 			defer wg.Done()
@@ -398,7 +425,7 @@ func (c CacheLayer) seedPositiveEntries(ctx context.Context, cacheKeys []string)
 				}
 				_, _ = c.bucket.PutString(timeoutCtx, key, trueString)
 			})
-		}(cacheKey)
+		}(key)
 	}
 	wg.Wait()
 }
@@ -461,12 +488,12 @@ func (c CacheLayer) buildResponseAndWriteBack(
 
 		// Queue the cache write, unless this replica's authorization model is
 		// not the announced one: see modelFence.
-		if shouldCache && c.bucket != nil && c.fence.isBlocked() {
+		if shouldCache && c.usesEntries() && c.fence.isBlocked() {
 			cacheWriteBacksFenced.Add(1)
-		} else if shouldCache && c.bucket != nil {
-			cacheKey := "rel." + cacheKeyEncoder.EncodeToString([]byte(relationKey))
+		} else if shouldCache && c.usesEntries() {
+			key := cacheKey(c.modelID, relationKey)
 			allowedValue := allowed
-			cacheKeys = append(cacheKeys, cacheKey)
+			cacheKeys = append(cacheKeys, key)
 			cachedItems = append(cachedItems, req)
 			cachePuts = append(cachePuts, func(putParent context.Context) {
 				if c.fence.isBlocked() {
@@ -476,7 +503,7 @@ func (c CacheLayer) buildResponseAndWriteBack(
 				putCtx, cancel := context.WithTimeout(putParent, cacheWriteTimeout)
 				defer cancel()
 				if slotErr := withCacheOpSlot(putCtx, func() {
-					if _, err := c.bucket.Put(putCtx, cacheKey, []byte(allowedValue)); err != nil {
+					if _, err := c.bucket.Put(putCtx, key, []byte(allowedValue)); err != nil {
 						logger.With(errKey, err).ErrorContext(putCtx, "failed to cache relation")
 					}
 				}); slotErr != nil {

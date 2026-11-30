@@ -566,7 +566,7 @@ func TestCacheKeyGeneration(t *testing.T) {
 				Relation: "writer",
 				Object:   "project:456",
 			},
-			wantKey: "rel." + encoder.EncodeToString([]byte("project:456#writer@user:123")),
+			wantKey: "rel." + testModelA + "." + encoder.EncodeToString([]byte("project:456#writer@user:123")),
 		},
 		{
 			name: "wildcard user",
@@ -575,17 +575,17 @@ func TestCacheKeyGeneration(t *testing.T) {
 				Relation: "viewer",
 				Object:   "project:public",
 			},
-			wantKey: "rel." + encoder.EncodeToString([]byte("project:public#viewer@user:*")),
+			wantKey: "rel." + testModelA + "." + encoder.EncodeToString([]byte("project:public#viewer@user:*")),
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			relationKey := tt.tuple.Object + "#" + tt.tuple.Relation + "@" + tt.tuple.User
-			cacheKey := "rel." + encoder.EncodeToString([]byte(relationKey))
+			got := cacheKey(testModelA, relationKey)
 
-			if cacheKey != tt.wantKey {
-				t.Errorf("cache key mismatch: got %s, want %s", cacheKey, tt.wantKey)
+			if got != tt.wantKey {
+				t.Errorf("cache key mismatch: got %s, want %s", got, tt.wantKey)
 			}
 		})
 	}

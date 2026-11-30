@@ -166,9 +166,11 @@ func (s FgaService) invalidationPlan(
 }
 
 // withModelGuard returns a copy of the service whose scoped writes check the
-// announced authorization model against modelID.
+// announced authorization model against modelID, and whose cache entries are
+// keyed by it.
 func (s FgaService) withModelGuard(modelID string) FgaService {
 	s.invalidation.modelID = modelID
+	s.cache.modelID = modelID
 	return s
 }
 
@@ -558,7 +560,7 @@ func (s FgaService) SyncObjectTuples(
 			// control-line limit. Access checks reject such lines, so the entry
 			// could never be read anyway.
 			if len(relationKey) <= maxRelationKeyBytes {
-				cacheKeysByTuple[relationKey] = "rel." + cacheKeyEncoder.EncodeToString([]byte(relationKey))
+				cacheKeysByTuple[relationKey] = cacheKey(s.cache.modelID, relationKey)
 			}
 		}
 	}

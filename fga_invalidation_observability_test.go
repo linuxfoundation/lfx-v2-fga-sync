@@ -151,9 +151,7 @@ func TestLookupSpanReportsModeAndStaleMarkerKinds(t *testing.T) {
 	sr := useRecordingTracer(t)
 
 	at := func(minutes int) time.Time { return invalidationTestBase.Add(time.Duration(minutes) * time.Minute) }
-	entryKey := func(relationKey string) string {
-		return "rel." + cacheKeyEncoder.EncodeToString([]byte(relationKey))
-	}
+	entryKey := func(relationKey string) string { return cacheKey(testModelA, relationKey) }
 
 	kv := newFlakyKV()
 	// Cached answers, all created at minute 1 except the fresh one.
@@ -177,7 +175,7 @@ func TestLookupSpanReportsModeAndStaleMarkerKinds(t *testing.T) {
 			},
 		}, nil)
 
-	service := newFgaService(fgaClient, kv, true).withInvalidation(invalidationReadScoped, nil)
+	service := newFgaService(fgaClient, kv, true).withInvalidation(invalidationReadScoped, nil).withModelGuard(testModelA)
 
 	_, err := service.CheckRelationships(context.Background(), []ClientCheckRequest{
 		{User: "user:a", Relation: "viewer", Object: "meeting:m1"}, // stale: user marker
@@ -207,7 +205,7 @@ func TestLookupSpanReportsUnreadableMarkers(t *testing.T) {
 	sr := useRecordingTracer(t)
 
 	kv := newFlakyKV()
-	kv.PutAt("rel."+cacheKeyEncoder.EncodeToString([]byte("meeting:m1#viewer@user:a")), []byte("true"), invalidationTestBase)
+	kv.PutAt(cacheKey(testModelA, "meeting:m1#viewer@user:a"), []byte("true"), invalidationTestBase)
 	kv.failGet = func(key string) error {
 		if key == typeMarkerKey("meeting") {
 			return assert.AnError
@@ -222,7 +220,7 @@ func TestLookupSpanReportsUnreadableMarkers(t *testing.T) {
 			Result: &map[string]openfga.BatchCheckSingleResult{"1": {Allowed: openfga.PtrBool(true)}},
 		}, nil)
 
-	service := newFgaService(fgaClient, kv, true).withInvalidation(invalidationScoped, nil)
+	service := newFgaService(fgaClient, kv, true).withInvalidation(invalidationScoped, nil).withModelGuard(testModelA)
 	_, err := service.CheckRelationships(context.Background(), []ClientCheckRequest{
 		{User: "user:a", Relation: "viewer", Object: "meeting:m1"},
 	})

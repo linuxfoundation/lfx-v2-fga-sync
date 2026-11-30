@@ -67,7 +67,7 @@ func TestSyncObjectTuplesSeedsPositiveCacheOnlyAfterSuccessfulWrite(t *testing.T
 				On("Write", mock.Anything, mock.Anything, mock.Anything).
 				Return(&client.ClientWriteResponse{}, tt.writeErr)
 			cache := &cacheWriteRecorder{writes: make(chan string, 1)}
-			service := newFgaService(fgaClient, cache, false)
+			service := newFgaService(fgaClient, cache, false).withModelGuard(testModelA)
 			tuple := client.ClientTupleKey{User: "user:alice", Relation: "writer", Object: "project:resource-1"}
 
 			_, _, err := service.SyncObjectTuples(
@@ -123,7 +123,7 @@ func TestSyncObjectTuplesDoesNotSeedCacheForTupleSkippedDuringInvalidTupleRetry(
 		Once()
 
 	cache := &cacheWriteRecorder{writes: make(chan string, 2)}
-	service := newFgaService(fgaClient, cache, false)
+	service := newFgaService(fgaClient, cache, false).withModelGuard(testModelA)
 
 	writes := []client.ClientTupleKey{
 		{User: "user:alice", Relation: "writer", Object: "project:resource-1"},
@@ -133,9 +133,7 @@ func TestSyncObjectTuplesDoesNotSeedCacheForTupleSkippedDuringInvalidTupleRetry(
 	_, _, err := service.SyncObjectTuples(context.Background(), "project:resource-1", writes)
 	require.NoError(t, err)
 
-	survivingCacheKey := "rel." + cacheKeyEncoder.EncodeToString(
-		[]byte("project:resource-1#viewer@user:bob"),
-	)
+	survivingCacheKey := cacheKey(testModelA, "project:resource-1#viewer@user:bob")
 
 	// seedPositiveCacheEntries blocks until all cache writes complete, so both
 	// checks below are deterministic by the time SyncObjectTuples has returned.
@@ -172,7 +170,7 @@ func TestSyncObjectTuplesDoesNotSeedOverlongRelationKey(t *testing.T) {
 		Once()
 
 	cache := &cacheWriteRecorder{writes: make(chan string, 2)}
-	service := newFgaService(fgaClient, cache, false)
+	service := newFgaService(fgaClient, cache, false).withModelGuard(testModelA)
 
 	writes := []client.ClientTupleKey{
 		{User: longUser, Relation: "viewer", Object: "project:resource-1"},
@@ -185,7 +183,7 @@ func TestSyncObjectTuplesDoesNotSeedOverlongRelationKey(t *testing.T) {
 
 	select {
 	case key := <-cache.writes:
-		assert.Equal(t, "rel."+cacheKeyEncoder.EncodeToString([]byte("project:resource-1#viewer@user:bob")), key)
+		assert.Equal(t, cacheKey(testModelA, "project:resource-1#viewer@user:bob"), key)
 	default:
 		t.Fatal("expected the normal tuple's cache entry to be seeded")
 	}
@@ -564,7 +562,7 @@ func TestCheckWriteBackRacingInvalidation(t *testing.T) {
 			if tt.revokeInCheck {
 				call.Run(func(mock.Arguments) { revoke(kv, tt.marker)() })
 			}
-			service := newFgaService(fgaClient, kv, true).withInvalidation(tt.mode, nil)
+			service := newFgaService(fgaClient, kv, true).withInvalidation(tt.mode, nil).withModelGuard(testModelA)
 
 			result, err := service.CheckRelationships(ctx, []client.ClientCheckRequest{tuple})
 			require.NoError(t, err, "the guard must never fail the check")
@@ -604,13 +602,13 @@ func TestCacheLayerFenceStopsWriteBacksAndSeeding(t *testing.T) {
 	tuple := client.ClientBatchCheckItem{Object: "project:example", Relation: "viewer", User: "user:example-user"}
 	result := map[string]openfga.BatchCheckSingleResult{"1": {Allowed: openfga.PtrBool(true)}}
 	byID := map[string]client.ClientBatchCheckItem{"1": tuple}
-	wantKey := "rel." + cacheKeyEncoder.EncodeToString([]byte("project:example#viewer@user:example-user"))
+	wantKey := cacheKey(testModelA, "project:example#viewer@user:example-user")
 
 	t.Run("a blocked fence skips both and still replies", func(t *testing.T) {
 		kv := &keyRecordingKV{}
 		fence := &modelFence{}
 		fence.blocked.Store(true)
-		cache := CacheLayer{bucket: kv, fence: fence}
+		cache := CacheLayer{bucket: kv, fence: fence, modelID: testModelA}
 		before := cacheWriteBacksFenced.Value()
 
 		out := cache.buildResponseAndWriteBack(ctx, nil, result, byID, invalidationCutoffs{}, false)
@@ -625,7 +623,7 @@ func TestCacheLayerFenceStopsWriteBacksAndSeeding(t *testing.T) {
 		for name, fence := range map[string]*modelFence{"unblocked": {}, "none": nil} {
 			t.Run(name, func(t *testing.T) {
 				kv := &keyRecordingKV{}
-				cache := CacheLayer{bucket: kv, fence: fence}
+				cache := CacheLayer{bucket: kv, fence: fence, modelID: testModelA}
 				cache.buildResponseAndWriteBack(ctx, nil, result, byID, invalidationCutoffs{}, false)
 				assert.Equal(t, []string{wantKey}, kv.puts)
 			})
@@ -654,7 +652,7 @@ func TestSeedPositiveEntriesRechecksFenceBeforeWriting(t *testing.T) {
 
 	kv := &keyRecordingKV{}
 	fence := &modelFence{}
-	cache := CacheLayer{bucket: kv, fence: fence}
+	cache := CacheLayer{bucket: kv, fence: fence, modelID: testModelA}
 	before := cacheWriteBacksFenced.Value()
 
 	done := make(chan struct{})
@@ -672,4 +670,209 @@ func TestSeedPositiveEntriesRechecksFenceBeforeWriting(t *testing.T) {
 	defer kv.mu.Unlock()
 	assert.Empty(t, kv.puts, "a seed write that waited past the announcement must not be written")
 	assert.Equal(t, int64(2), cacheWriteBacksFenced.Value()-before)
+}
+
+const (
+	testModelA = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	testModelB = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
+)
+
+// checkLines runs CheckRelationships and returns its reply as relation key to
+// answer.
+func checkLines(t *testing.T, service FgaService, tuples ...client.ClientCheckRequest) map[string]string {
+	t.Helper()
+	result, err := service.CheckRelationships(context.Background(), tuples)
+	require.NoError(t, err)
+	got := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(result)), "\n") {
+		parts := strings.SplitN(line, "\t", 2)
+		require.Len(t, parts, 2, "malformed response line: %q", line)
+		got[parts[0]] = parts[1]
+	}
+	return got
+}
+
+// batchCheckAnswering returns an OpenFGA mock whose BatchCheck answers every
+// request with allowed.
+func batchCheckAnswering(allowed bool) *MockFgaClient {
+	fgaClient := new(MockFgaClient)
+	fgaClient.
+		On("BatchCheck", mock.Anything, mock.Anything).
+		Return(&openfga.BatchCheckResponse{
+			Result: &map[string]openfga.BatchCheckSingleResult{"1": {Allowed: openfga.PtrBool(allowed)}},
+		}, nil)
+	return fgaClient
+}
+
+// TestCacheEntriesAreScopedToTheModel covers ops#2096: an answer cached by a
+// replica on one authorization model is never served by a replica on another,
+// whichever path wrote it, and still is by a replica on the same model.
+func TestCacheEntriesAreScopedToTheModel(t *testing.T) {
+	ctx := context.Background()
+	tuple := client.ClientBatchCheckItem{Object: "project:example", Relation: "viewer", User: "user:example-user"}
+	relationKey := "project:example#viewer@user:example-user"
+
+	t.Run("write-back", func(t *testing.T) {
+		kv := NewMockKeyValue()
+		cacheA := CacheLayer{bucket: kv, modelID: testModelA}
+		cacheA.buildResponseAndWriteBack(ctx, nil,
+			map[string]openfga.BatchCheckSingleResult{"1": {Allowed: openfga.PtrBool(true)}},
+			map[string]client.ClientBatchCheckItem{"1": tuple}, invalidationCutoffs{}, false)
+
+		assert.Equal(t, cacheOutcomeHit, cacheA.lookupEntry(ctx, tuple, invalidationCutoff{}).kind)
+		cacheB := CacheLayer{bucket: kv, modelID: testModelB}
+		assert.Equal(t, cacheOutcomeMiss, cacheB.lookupEntry(ctx, tuple, invalidationCutoff{}).kind)
+	})
+
+	t.Run("seed after a tuple write", func(t *testing.T) {
+		kv := NewMockKeyValue()
+		fgaClient := new(MockFgaClient)
+		fgaClient.
+			On("Read", mock.Anything, mock.Anything, client.ClientReadOptions{}).
+			Return(&client.ClientReadResponse{}, nil)
+		fgaClient.
+			On("Write", mock.Anything, mock.Anything, mock.Anything).
+			Return(&client.ClientWriteResponse{}, nil)
+		service := newFgaService(fgaClient, kv, true).withModelGuard(testModelA)
+		written := client.ClientTupleKey{User: "user:example-user", Relation: "viewer", Object: "project:example"}
+
+		_, _, err := service.SyncObjectTuples(ctx, "project:example", []client.ClientTupleKey{written})
+		require.NoError(t, err)
+
+		_, err = kv.Get(ctx, cacheKey(testModelA, relationKey))
+		require.NoError(t, err, "the seed is written under the replica's model")
+		cacheB := CacheLayer{bucket: kv, modelID: testModelB}
+		assert.Equal(t, cacheOutcomeMiss, cacheB.lookupEntry(ctx, tuple, invalidationCutoff{}).kind)
+	})
+
+	t.Run("access check", func(t *testing.T) {
+		kv := &perKeyErrorKV{entries: map[string]jetstream.KeyValueEntry{
+			cacheKey(testModelA, relationKey): fixedEntry{value: []byte("true"), created: time.Now()},
+		}}
+		request := client.ClientCheckRequest{Object: tuple.Object, Relation: tuple.Relation, User: tuple.User}
+
+		fromCache := newFgaService(new(MockFgaClient), kv, true).withModelGuard(testModelA)
+		assert.Equal(t, map[string]string{relationKey: "true"}, checkLines(t, fromCache, request))
+
+		fgaClient := batchCheckAnswering(false)
+		otherModel := newFgaService(fgaClient, kv, true).withModelGuard(testModelB)
+		assert.Equal(t, map[string]string{relationKey: "false"}, checkLines(t, otherModel, request))
+		fgaClient.AssertExpectations(t)
+	})
+}
+
+// TestCacheWithoutWellFormedModelIsNotUsed covers a replica whose model ID is
+// missing or not a ULID: it cannot say which model an answer belongs to, so it
+// reads and writes no entries but still writes invalidation markers.
+func TestCacheWithoutWellFormedModelIsNotUsed(t *testing.T) {
+	ctx := context.Background()
+	tuple := client.ClientBatchCheckItem{Object: "project:example", Relation: "viewer", User: "user:example-user"}
+
+	for name, modelID := range map[string]string{"empty": "", "not a ULID": "fixture-model"} {
+		t.Run(name, func(t *testing.T) {
+			kv := &keyRecordingKV{}
+			cache := CacheLayer{bucket: kv, modelID: modelID}
+
+			outcome := cache.lookupEntry(ctx, tuple, invalidationCutoff{})
+			out := cache.buildResponseAndWriteBack(ctx, nil,
+				map[string]openfga.BatchCheckSingleResult{"1": {Allowed: openfga.PtrBool(true)}},
+				map[string]client.ClientBatchCheckItem{"1": tuple}, invalidationCutoffs{}, false)
+
+			assert.Equal(t, cacheOutcomeMiss, outcome.kind)
+			assert.True(t, outcome.needsCheck)
+			assert.Contains(t, string(out), "project:example#viewer@user:example-user\ttrue")
+
+			fgaClient := new(MockFgaClient)
+			fgaClient.
+				On("Read", mock.Anything, mock.Anything, client.ClientReadOptions{}).
+				Return(&client.ClientReadResponse{}, nil)
+			fgaClient.
+				On("Write", mock.Anything, mock.Anything, mock.Anything).
+				Return(&client.ClientWriteResponse{}, nil)
+			service := newFgaService(fgaClient, kv, true).withModelGuard(modelID)
+			written := client.ClientTupleKey{User: "user:example-user", Relation: "viewer", Object: "project:example"}
+			_, _, err := service.SyncObjectTuples(ctx, "project:example", []client.ClientTupleKey{written})
+			require.NoError(t, err)
+
+			kv.mu.Lock()
+			defer kv.mu.Unlock()
+			assert.Empty(t, kv.gets, "no entry is read")
+			assert.Equal(t, []string{"inv"}, kv.puts, "only the invalidation marker is written")
+		})
+	}
+}
+
+// TestOldFormatEntryIsIgnored covers a rollout where replicas on the previous
+// release still write keys without a model ID: the new key never matches
+// them, so the check goes to OpenFGA.
+func TestOldFormatEntryIsIgnored(t *testing.T) {
+	relationKey := "project:example#viewer@user:example-user"
+	kv := &perKeyErrorKV{entries: map[string]jetstream.KeyValueEntry{
+		"rel." + cacheKeyEncoder.EncodeToString([]byte(relationKey)): fixedEntry{value: []byte("true"), created: time.Now()},
+	}}
+	fgaClient := batchCheckAnswering(false)
+	service := newFgaService(fgaClient, kv, true).withModelGuard(testModelA)
+
+	got := checkLines(t, service, client.ClientCheckRequest{Object: "project:example", Relation: "viewer", User: "user:example-user"})
+
+	assert.Equal(t, map[string]string{relationKey: "false"}, got)
+	fgaClient.AssertExpectations(t)
+}
+
+// TestMarkersApplyToEntriesOfEveryModel covers invalidation markers, which are
+// not keyed by model: an invalidation makes entries of every model stale.
+func TestMarkersApplyToEntriesOfEveryModel(t *testing.T) {
+	now := time.Now()
+	relationKey := "project:example#viewer@user:example-user"
+	request := client.ClientCheckRequest{Object: "project:example", Relation: "viewer", User: "user:example-user"}
+
+	for name, marker := range map[string]string{
+		"global marker": globalInvalidationKey,
+		"type marker":   typeMarkerKey("project"),
+		"user marker":   userMarkerKey("project", "user:example-user"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			kv := &perKeyErrorKV{entries: map[string]jetstream.KeyValueEntry{
+				marker:                            fixedEntry{value: []byte("1"), created: now},
+				cacheKey(testModelA, relationKey): fixedEntry{value: []byte("true"), created: now.Add(-time.Minute)},
+				cacheKey(testModelB, relationKey): fixedEntry{value: []byte("true"), created: now.Add(-time.Minute)},
+			}}
+
+			for _, modelID := range []string{testModelA, testModelB} {
+				fgaClient := batchCheckAnswering(false)
+				service := newFgaService(fgaClient, kv, true).
+					withInvalidation(invalidationReadScoped, nil).withModelGuard(modelID)
+				assert.Equal(t, map[string]string{relationKey: "false"}, checkLines(t, service, request), modelID)
+				fgaClient.AssertExpectations(t)
+			}
+		})
+	}
+}
+
+// TestRestartedReplicaKeepsAnswering covers access checks around a replica
+// restart: a replica that comes back on the same model reads what the previous
+// instance cached, and with a cold cache every check is answered by OpenFGA.
+func TestRestartedReplicaKeepsAnswering(t *testing.T) {
+	ctx := context.Background()
+	tuple := client.ClientBatchCheckItem{Object: "project:example", Relation: "viewer", User: "user:example-user"}
+	request := client.ClientCheckRequest{Object: tuple.Object, Relation: tuple.Relation, User: tuple.User}
+	relationKey := "project:example#viewer@user:example-user"
+
+	t.Run("same model after restart", func(t *testing.T) {
+		kv := NewMockKeyValue()
+		before := CacheLayer{bucket: kv, modelID: testModelA}
+		before.buildResponseAndWriteBack(ctx, nil,
+			map[string]openfga.BatchCheckSingleResult{"1": {Allowed: openfga.PtrBool(true)}},
+			map[string]client.ClientBatchCheckItem{"1": tuple}, invalidationCutoffs{}, false)
+
+		restarted := newFgaService(new(MockFgaClient), kv, true).withModelGuard(testModelA)
+		assert.Equal(t, map[string]string{relationKey: "true"}, checkLines(t, restarted, request))
+	})
+
+	t.Run("cold cache", func(t *testing.T) {
+		fgaClient := batchCheckAnswering(true)
+		service := newFgaService(fgaClient, NewMockKeyValue(), true).withModelGuard(testModelA)
+		assert.Equal(t, map[string]string{relationKey: "true"}, checkLines(t, service, request))
+		fgaClient.AssertExpectations(t)
+	})
 }

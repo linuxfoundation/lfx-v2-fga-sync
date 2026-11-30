@@ -70,9 +70,9 @@ func TestCheckRelationshipsTracesCacheLookupAndWriteBack(t *testing.T) {
 
 	now := time.Now()
 	invalidatedBefore := now.Add(-time.Hour)
-	hitKey := "rel." + cacheKeyEncoder.EncodeToString([]byte("obj1#viewer@user:userA"))
-	staleKey := "rel." + cacheKeyEncoder.EncodeToString([]byte("obj3#viewer@user:userC"))
-	errKey := "rel." + cacheKeyEncoder.EncodeToString([]byte("obj4#viewer@user:userD"))
+	hitKey := cacheKey(testModelA, "obj1#viewer@user:userA")
+	staleKey := cacheKey(testModelA, "obj3#viewer@user:userC")
+	errKey := cacheKey(testModelA, "obj4#viewer@user:userD")
 
 	kv := &perKeyErrorKV{
 		entries: map[string]jetstream.KeyValueEntry{
@@ -94,7 +94,7 @@ func TestCheckRelationshipsTracesCacheLookupAndWriteBack(t *testing.T) {
 			},
 		}, nil)
 
-	service := newFgaService(fgaClient, kv, true)
+	service := newFgaService(fgaClient, kv, true).withModelGuard(testModelA)
 
 	ctx, parent := tracer.Start(context.Background(), "parent")
 	_, err := service.CheckRelationships(ctx, []ClientCheckRequest{
@@ -141,7 +141,7 @@ func TestCheckRelationshipsNoLookupSpanWhenCacheDisabled(t *testing.T) {
 			},
 		}, nil)
 
-	service := newFgaService(fgaClient, kv, false)
+	service := newFgaService(fgaClient, kv, false).withModelGuard(testModelA)
 	_, err := service.CheckRelationships(context.Background(), []ClientCheckRequest{
 		{User: "user:userA", Relation: "viewer", Object: "obj1"},
 	})
@@ -219,7 +219,7 @@ func TestWriteAndDeleteTuplesInvalidateSpanKeepsParent(t *testing.T) {
 		Return(&ClientWriteResponse{}, nil)
 	kv := new(MockNatsKeyValue)
 	kv.On("Put", mock.Anything, "inv", []byte("1")).Return(uint64(1), nil)
-	service := newFgaService(fgaClient, kv, false)
+	service := newFgaService(fgaClient, kv, false).withModelGuard(testModelA)
 
 	ctx, parent := tracer.Start(context.Background(), "parent")
 	_, err := service.WriteAndDeleteTuples(ctx,
@@ -242,7 +242,7 @@ func TestCacheLayerSeedPositiveEntriesTracesKeys(t *testing.T) {
 		sr := useRecordingTracer(t)
 		cache := &cacheWriteRecorder{writes: make(chan string, 2)}
 
-		CacheLayer{bucket: cache}.seedPositiveEntries(context.Background(), []string{"rel.A", "rel.B"})
+		CacheLayer{bucket: cache, modelID: testModelA}.seedPositiveEntries(context.Background(), []string{"rel.A", "rel.B"})
 
 		spans := spansNamed(sr, "fga_sync.cache.seed")
 		require.Len(t, spans, 1)
@@ -281,7 +281,7 @@ func TestWriteBackPutsRunUnderWriteBackSpan(t *testing.T) {
 	mapping := map[string]ClientBatchCheckItem{
 		"1": {User: "user:a", Relation: "viewer", Object: "obj1"},
 	}
-	CacheLayer{bucket: kv}.buildResponseAndWriteBack(
+	CacheLayer{bucket: kv, modelID: testModelA}.buildResponseAndWriteBack(
 		context.Background(), nil, result, mapping, invalidationCutoffs{}, false,
 	)
 
