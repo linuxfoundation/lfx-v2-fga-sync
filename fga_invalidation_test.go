@@ -2058,7 +2058,7 @@ func TestModelFenceRefresh(t *testing.T) {
 		put(t, kv, testModelA)
 		f := &modelFence{}
 		watchCtx, cancel := context.WithCancel(ctx)
-		go f.watch(watchCtx, kv, testModelA, time.Millisecond)
+		go f.watch(watchCtx, kv, testModelA, time.Millisecond, time.Hour)
 
 		put(t, kv, testModelB)
 		assert.Eventually(t, f.isBlocked, time.Second, time.Millisecond)
@@ -2219,10 +2219,6 @@ func TestKeepModelMarkerAlive(t *testing.T) {
 	})
 
 	t.Run("watch renews it on an interval", func(t *testing.T) {
-		prev := modelMarkerKeepAliveInterval
-		modelMarkerKeepAliveInterval = 5 * time.Millisecond
-		t.Cleanup(func() { modelMarkerKeepAliveInterval = prev })
-
 		kv := newFlakyKV()
 		_, err := kv.Put(ctx, modelMarkerKey, []byte(testModelA))
 		require.NoError(t, err)
@@ -2231,9 +2227,9 @@ func TestKeepModelMarkerAlive(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			(&modelFence{}).watch(watchCtx, kv, testModelA, time.Millisecond)
+			(&modelFence{}).watch(watchCtx, kv, testModelA, time.Millisecond, 5*time.Millisecond)
 		}()
-		defer func() { // runs before the cleanup above restores the interval
+		defer func() {
 			cancel()
 			<-done
 		}()
@@ -2363,10 +2359,6 @@ func TestModelFenceAnnounceAgainOutcomes(t *testing.T) {
 // outdated replica keeps writing for longer than the follow-up flush allows for.
 func TestModelFenceRefreshIsNotDelayedByMarkerRenewal(t *testing.T) {
 	ctx := context.Background()
-	prev := modelMarkerKeepAliveInterval
-	modelMarkerKeepAliveInterval = time.Millisecond
-	t.Cleanup(func() { modelMarkerKeepAliveInterval = prev })
-
 	kv := newFlakyKV()
 	_, err := kv.Put(ctx, modelMarkerKey, []byte(testModelA))
 	require.NoError(t, err)
@@ -2383,7 +2375,7 @@ func TestModelFenceRefreshIsNotDelayedByMarkerRenewal(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		f.watch(watchCtx, kv, testModelA, time.Millisecond)
+		f.watch(watchCtx, kv, testModelA, time.Millisecond, time.Millisecond)
 	}()
 	defer func() {
 		cancel()

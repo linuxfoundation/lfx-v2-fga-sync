@@ -227,7 +227,7 @@ func (s FgaService) withModelFence(ctx context.Context) FgaService {
 		return err
 	}}
 	fence.refresh(ctx, s.cache.bucket, s.invalidation.modelID)
-	go fence.watch(ctx, s.cache.bucket, s.invalidation.modelID, modelFenceInterval)
+	go fence.watch(ctx, s.cache.bucket, s.invalidation.modelID, modelFenceInterval, modelMarkerKeepAliveInterval)
 	s.cache.fence = fence
 	return s
 }

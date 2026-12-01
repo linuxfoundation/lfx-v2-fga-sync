@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -174,6 +175,29 @@ func envOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// accessCheckEnvVar turns off this service's access-check and read-tuples
+// subscriptions once lfx-v2-indexer-service serves them.
+const accessCheckEnvVar = "ACCESS_CHECK_ENABLED"
+
+// accessCheckEnabled reads ACCESS_CHECK_ENABLED. Only a value that parses as
+// false turns the subscriptions off: a typo must not leave a subject with no
+// subscriber.
+func accessCheckEnabled() bool {
+	raw := os.Getenv(accessCheckEnvVar)
+	if raw == "" {
+		return true
+	}
+	enabled, err := strconv.ParseBool(raw)
+	if err != nil {
+		logger.With("value", raw).Warn("unrecognized " + accessCheckEnvVar + "; keeping access-check subscriptions")
+		return true
+	}
+	if !enabled {
+		logger.Info("access-check subscriptions turned off by " + accessCheckEnvVar)
+	}
+	return enabled
 }
 
 // bindCacheBucket binds the JetStream KV cache bucket. When the bucket does
@@ -613,7 +637,7 @@ func (s *server) subscribeToSubject(subject, description, queue string, handler 
 func (s *server) createQueueSubscriptions(handlerService HandlerService) error {
 	queue := constants.FgaSyncQueue
 
-	for _, config := range queueSubscriptionConfigs(handlerService) {
+	for _, config := range queueSubscriptionConfigs(handlerService, accessCheckEnabled()) {
 		if err := s.subscribeToSubject(config.subject, config.description, queue, config.handler); err != nil {
 			return err
 		}
@@ -630,7 +654,13 @@ func (s *server) createQueueSubscriptions(handlerService HandlerService) error {
 // here. See docs/runbooks/fga-sync-jetstream-cutover.md (Phase 2) for the
 // preconditions that gate this deploy and the accepted risk of shipping the
 // stream widening and this removal together.
-func queueSubscriptionConfigs(handlerService HandlerService) []subscriptionConfig {
+//
+// With accessCheck false it lists none: lfx-v2-indexer-service then answers
+// both subjects in the same queue group.
+func queueSubscriptionConfigs(handlerService HandlerService, accessCheck bool) []subscriptionConfig {
+	if !accessCheck {
+		return nil
+	}
 	return []subscriptionConfig{
 		{
 			subject:     constants.AccessCheckSubject,

@@ -268,7 +268,7 @@ own model definitions; it only writes tuples that the model allows.
 | Generic sync handlers and tuple I/O | `lfx-v2-fga-sync` (this repo) |
 | Per-resource emission rules (what relations a service sends) | Each resource service's `docs/fga-contract.md` |
 | Heimdall `openfga_check` rules per HTTP verb/path | Each service's Helm chart `ruleset.yaml` |
-| Runtime access checks (`lfx.access_check.request`) | `lfx-v2-fga-sync` answers them; `lfx-v2-access-check` exposes an HTTP wrapper |
+| Runtime access checks (`lfx.access_check.request`) | `lfx-v2-fga-sync` answers them unless `ACCESS_CHECK_ENABLED=false`; `lfx-v2-indexer-service` also answers them, in the same queue group, when its `ACCESS_CHECK_ENABLED=true`; `lfx-v2-access-check` exposes an HTTP wrapper |
 
 ### Permission inheritance pattern in the model
 

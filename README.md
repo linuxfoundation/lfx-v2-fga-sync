@@ -179,6 +179,7 @@ make helm-install-local
 | `CACHE_BUCKET` | JetStream KeyValue bucket name | `fga-sync-cache` | No |
 | `USE_CACHE` | Whether to try to use cache for access checks | `false` | No |
 | `INVALIDATION_MODE` | Cache invalidation scoping: `global`, `read-scoped`, or `scoped` (see `docs/fga-sync-contract.md`) | `global` | No |
+| `ACCESS_CHECK_ENABLED` | Whether to subscribe to `lfx.access_check.request` and `lfx.access_check.read_tuples`; a value that does not parse as a boolean keeps them on | `true` | No |
 | `PORT` | HTTP server port | `8080` | No |
 | `DEBUG` | Enable debug logging | `false` | No |
 
@@ -230,6 +231,12 @@ formats, examples, and integration guidance.
 |---------|-------------|
 | `lfx.access_check.request` | Check one or more authorization relationships |
 | `lfx.access_check.read_tuples` | Return all direct OpenFGA tuples for a user + object type |
+
+These two subscriptions follow `ACCESS_CHECK_ENABLED` (Helm: `application.accessCheck.enabled`).
+[lfx-v2-indexer-service](https://github.com/linuxfoundation/lfx-v2-indexer-service) can answer the same subjects in
+the same `lfx.fga-sync.queue` queue group, so while both subscribe each request is answered by one replica of either
+service. Turn them off here only once the indexer answers them in that environment; with neither subscribed, callers
+time out.
 
 #### Sync Subjects
 

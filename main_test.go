@@ -13,6 +13,8 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
+
+	"github.com/linuxfoundation/lfx-v2-fga-sync/pkg/constants"
 )
 
 // stubNatsChecker implements natsReadyChecker for unit tests.
@@ -199,4 +201,36 @@ func TestBindCacheBucket(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAccessCheckEnabled(t *testing.T) {
+	tests := []struct {
+		value string
+		want  bool
+	}{
+		{"", true},
+		{"true", true},
+		{"1", true},
+		{"false", false},
+		{"FALSE", false},
+		{"0", false},
+		{"maybe", true},
+		{"off", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			t.Setenv(accessCheckEnvVar, tt.value)
+			assert.Equal(t, tt.want, accessCheckEnabled())
+		})
+	}
+}
+
+func TestQueueSubscriptionConfigsFollowAccessCheck(t *testing.T) {
+	assert.Empty(t, queueSubscriptionConfigs(*setupService(), false))
+
+	var subjects []string
+	for _, config := range queueSubscriptionConfigs(*setupService(), true) {
+		subjects = append(subjects, config.subject)
+	}
+	assert.Equal(t, []string{constants.AccessCheckSubject, constants.ReadTuplesSubject}, subjects)
 }
