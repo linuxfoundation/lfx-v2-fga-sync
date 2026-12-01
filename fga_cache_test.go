@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -798,6 +799,26 @@ func TestCacheWithoutWellFormedModelIsNotUsed(t *testing.T) {
 			defer kv.mu.Unlock()
 			assert.Empty(t, kv.gets, "no entry is read")
 			assert.Equal(t, []string{"inv"}, kv.puts, "only the invalidation marker is written")
+		})
+	}
+}
+
+// TestCheckWithoutWellFormedModelSkipsMarkerReads covers a replica whose cache
+// reads no entries: an unreadable invalidation marker must not fail its checks,
+// which go to OpenFGA as with the cache off.
+func TestCheckWithoutWellFormedModelSkipsMarkerReads(t *testing.T) {
+	for name, modelID := range map[string]string{"empty": "", "not a ULID": "fixture-model"} {
+		t.Run(name, func(t *testing.T) {
+			kv := newFlakyKV()
+			kv.failGet = func(string) error { return errors.New("marker read failed") }
+			fgaClient := batchCheckAnswering(true)
+			service := newFgaService(fgaClient, kv, true).withModelGuard(modelID)
+
+			got := checkLines(t, service, client.ClientCheckRequest{Object: "project:example", Relation: "viewer", User: "user:example-user"})
+
+			assert.Equal(t, map[string]string{"project:example#viewer@user:example-user": "true"}, got)
+			assert.Zero(t, kv.gets.Load(), "no key is read")
+			fgaClient.AssertExpectations(t)
 		})
 	}
 }

@@ -618,12 +618,11 @@ func (c CacheLayer) announceModel(ctx context.Context, modelID string) (flushed 
 }
 
 // modelFence stops a replica from writing to the shared cache while the
-// announced authorization model is not its own. Cache keys do not carry the
-// model, so an outdated replica that kept answering checks during a rollout
-// would write answers computed under the old model where replicas on the new
-// model read them as fresh, and the startup flushes cannot clear what is
-// written after them. Reads are unaffected: the replica keeps serving, from the
-// cache and from OpenFGA.
+// announced authorization model is not its own. Cache keys carry the model, so
+// replicas on the new model never read answers an outdated replica writes back
+// during a rollout; the fence predates model-scoped keys and is kept as a
+// second guard. Reads are unaffected: the replica keeps serving, from the cache
+// and from OpenFGA.
 //
 // The zero value is not fenced, and so is a nil *modelFence.
 type modelFence struct {
