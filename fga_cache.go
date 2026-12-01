@@ -67,8 +67,10 @@ var (
 	// The key format (see cacheKey; it carries the authorization model ID) and the
 	// last-invalidation marker semantics in this file are duplicated in
 	// lfx-v2-indexer-service/internal/infrastructure/fgacache/keys.go and natskv.go.
-	// While both services read or write the same cache they must stay identical.
-	// Change them in both repos and upgrade both services together.
+	// Change them in both repos. The marker semantics must stay identical while
+	// both services use the same cache. The key format may differ for a while:
+	// each service then misses the other's entries and asks OpenFGA, so no answer
+	// is wrong, and hits are shared again once both run the same format.
 	// fga-sync seeds without a guard only because its tuple writes never overlap
 	// (one consumer, MaxAckPending 1; see accessMutationConsumerConfig). Any other
 	// writer seeding this bucket concurrently must skip its seed when another

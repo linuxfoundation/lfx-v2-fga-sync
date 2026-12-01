@@ -357,7 +357,7 @@ not define, a tuple with a condition, a malformed object, or a scoped marker tha
 fails to write. A batch touching more than 32 (type, user) pairs folds user
 markers into type markers.
 
-The cache key format and the `inv` key are unchanged. Per-object scoping is not
+Scoping does not change the cache key or the `inv` key. Per-object scoping is not
 done: a marker covers every object of its type.
 
 #### `INVALIDATION_MODE`

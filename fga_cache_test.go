@@ -863,7 +863,9 @@ func TestMarkersApplyToEntriesOfEveryModel(t *testing.T) {
 				fgaClient := batchCheckAnswering(false)
 				service := newFgaService(fgaClient, kv, true).
 					withInvalidation(invalidationReadScoped, nil).withModelGuard(modelID)
+				staleBefore := cacheStaleHits.Value()
 				assert.Equal(t, map[string]string{relationKey: "false"}, checkLines(t, service, request), modelID)
+				assert.Equal(t, staleBefore+1, cacheStaleHits.Value(), "the cached entry is read and found stale: %s", modelID)
 				fgaClient.AssertExpectations(t)
 			}
 		})
