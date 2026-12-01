@@ -709,10 +709,14 @@ func (f *modelFence) tryAnnounceAgain(ctx context.Context) bool {
 	}
 }
 
-// watch refreshes the fence every interval until ctx ends. It also keeps the
-// replica's own marker from expiring, on its own goroutine so a slow renewal
-// cannot delay the refresh that closes the fence.
-func (f *modelFence) watch(ctx context.Context, bucket INatsKeyValue, modelID string, interval time.Duration) {
+// watch refreshes the fence every interval until ctx ends. It also renews the
+// replica's own marker every keepAliveEvery, on its own goroutine so a slow
+// renewal cannot delay the refresh that closes the fence. Both intervals are
+// arguments, read by the caller, so a watcher outliving its caller never reads
+// a package variable a later test is changing.
+func (f *modelFence) watch(
+	ctx context.Context, bucket INatsKeyValue, modelID string, interval, keepAliveEvery time.Duration,
+) {
 	var keepAlive sync.WaitGroup
 	keepAlive.Add(1)
 	go func(every time.Duration) {
@@ -727,7 +731,7 @@ func (f *modelFence) watch(ctx context.Context, bucket INatsKeyValue, modelID st
 				keepModelMarkerAlive(ctx, bucket, modelID)
 			}
 		}
-	}(modelMarkerKeepAliveInterval)
+	}(keepAliveEvery)
 	defer keepAlive.Wait()
 
 	ticker := time.NewTicker(interval)
