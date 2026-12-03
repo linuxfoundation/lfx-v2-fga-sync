@@ -135,6 +135,60 @@ type FgaService struct {
 	cache        CacheLayer
 	useCache     bool
 	invalidation invalidationConfig
+	// checkCacheWindow is how long after an invalidation marker a check that
+	// has to go to OpenFGA asks it to skip its own check cache. Zero disables
+	// it. See withCheckCacheWindow.
+	checkCacheWindow time.Duration
+}
+
+const (
+	// checkCacheWindowEnv names the environment variable that sets the window
+	// withCheckCacheWindow takes. It is a Go duration such as "15s"; "0"
+	// disables the behavior.
+	checkCacheWindowEnv = "OPENFGA_CHECK_CACHE_WINDOW"
+
+	// defaultCheckCacheWindow covers OpenFGA's check-query cache TTL (10s in the
+	// platform chart) plus margin for clock skew between this service and the
+	// KV server and for slow requests.
+	defaultCheckCacheWindow = 15 * time.Second
+)
+
+// checkCacheWindowFromEnv reads checkCacheWindowEnv. An unset value uses
+// defaultCheckCacheWindow; so does a value that is not a non-negative
+// duration, because the window only ever narrows a staleness the service
+// otherwise accepts, so failing open to the default is the safer outcome.
+func checkCacheWindowFromEnv() time.Duration {
+	raw := os.Getenv(checkCacheWindowEnv)
+	if raw == "" {
+		return defaultCheckCacheWindow
+	}
+	window, err := time.ParseDuration(raw)
+	if err != nil || window < 0 {
+		logger.With("value", raw).Warn("invalid " + checkCacheWindowEnv + "; using " + defaultCheckCacheWindow.String())
+		return defaultCheckCacheWindow
+	}
+	return window
+}
+
+// withCheckCacheWindow returns a copy of the service that, for a check whose
+// applicable invalidation marker is younger than window, asks OpenFGA for
+// HIGHER_CONSISTENCY so the answer does not come from OpenFGA's own check
+// cache. A tuple write invalidates this service's cache but not OpenFGA's, so
+// for as long as OpenFGA's check cache TTL, OpenFGA can still return the
+// answer from before the write, and the cache would then store it as current.
+// Pick a window that covers OpenFGA's check cache TTL with some margin; zero
+// disables the behavior.
+func (s FgaService) withCheckCacheWindow(window time.Duration) FgaService {
+	s.checkCacheWindow = window
+	return s
+}
+
+// needsHigherConsistency reports whether a check whose applicable
+// invalidation marker has the given time must skip OpenFGA's check cache. A
+// marker with no time (never invalidated) does not. A marker in the future is
+// the stale-everything cutoff used for unreadable markers, which also does.
+func (s FgaService) needsHigherConsistency(cutoff time.Time) bool {
+	return s.checkCacheWindow > 0 && !cutoff.IsZero() && time.Since(cutoff) < s.checkCacheWindow
 }
 
 // withInvalidation returns a copy of the service that scopes cache
@@ -256,16 +310,23 @@ func (s FgaService) announceModelOrDegrade(ctx context.Context) FgaService {
 	}
 }
 
-// recordLookupOutcomes sets the hit, stale-hit and miss counts on a
+// recordLookupOutcomes sets the hit, stale-hit, miss and higher-consistency counts on a
 // fga_sync.cache.lookup span. Stale hits are also broken down by the marker
 // that caused them, so a burst can be told apart as a scoped write (type or
-// user marker) or a global one.
-func recordLookupOutcomes(span trace.Span, hits, staleHits, misses int, staleByKind map[markerKind]int) {
+// user marker) or a global one. higherConsistency is the number of checks
+// routed to the higher-consistency path at lookup time; the
+// cache_higher_consistency counter only counts those actually sent.
+func recordLookupOutcomes(
+	span trace.Span, hits, staleHits, misses, higherConsistency int, staleByKind map[markerKind]int,
+) {
 	span.SetAttributes(
 		attribute.Int("fga_sync.cache.lookup.hits", hits),
 		attribute.Int("fga_sync.cache.lookup.stale_hits", staleHits),
 		attribute.Int("fga_sync.cache.lookup.misses", misses),
 	)
+	if higherConsistency > 0 {
+		span.SetAttributes(attribute.Int("fga_sync.cache.lookup.higher_consistency", higherConsistency))
+	}
 	for _, kind := range staleMarkerKinds {
 		if n := staleByKind[kind]; n > 0 {
 			span.SetAttributes(attribute.Int("fga_sync.cache.lookup.stale_hits."+string(kind), n))
@@ -601,6 +662,10 @@ func (s FgaService) CheckRelationships(ctx context.Context, tuples []ClientCheck
 	message := make([]byte, 0, 80*len(tuples))
 
 	tuplesToCheck := make([]ClientBatchCheckItem, 0) // list of tuples to check in OpenFGA if not in cache
+	// recentToCheck is the subset of those whose invalidation marker is young
+	// enough that OpenFGA's own check cache may still hold the pre-write
+	// answer; they are checked with HIGHER_CONSISTENCY. See withCheckCacheWindow.
+	recentToCheck := make([]ClientBatchCheckItem, 0)
 	tupleItems := make([]ClientBatchCheckItem, 0, len(tuples))
 	for _, tuple := range tuples {
 		tupleItems = append(tupleItems, ClientBatchCheckItem{
@@ -652,7 +717,9 @@ func (s FgaService) CheckRelationships(ctx context.Context, tuples []ClientCheck
 		g.SetLimit(cacheLookupConcurrency)
 		for i, tuple := range tupleItems {
 			g.Go(func() error {
-				outcomes[i] = s.cache.lookupEntry(gctx, tuple, cutoffs.cutoffFor(tuple))
+				cutoff := cutoffs.cutoffFor(tuple)
+				outcomes[i] = s.cache.lookupEntry(gctx, tuple, cutoff)
+				outcomes[i].recent = s.needsHigherConsistency(cutoff.at)
 				return nil
 			})
 		}
@@ -675,17 +742,21 @@ func (s FgaService) CheckRelationships(ctx context.Context, tuples []ClientCheck
 				misses++
 			}
 			if outcome.needsCheck {
-				tuplesToCheck = append(tuplesToCheck, tupleItems[i])
+				if outcome.recent {
+					recentToCheck = append(recentToCheck, tupleItems[i])
+				} else {
+					tuplesToCheck = append(tuplesToCheck, tupleItems[i])
+				}
 				continue
 			}
 			message = append(message, outcome.hitLine...)
 		}
-		recordLookupOutcomes(lookupSpan, hits, staleHits, misses, staleByKind)
+		recordLookupOutcomes(lookupSpan, hits, staleHits, misses, len(recentToCheck), staleByKind)
 		lookupSpan.End()
 	}
 
 	// If we have no tuples to check, return the cached message.
-	if len(tuplesToCheck) == 0 {
+	if len(tuplesToCheck) == 0 && len(recentToCheck) == 0 {
 		if len(message) < 1 {
 			// This shouldn't happen (tuples was non-empty, so tuplesToCheck should
 			// only be empty if we appended cache-hits to message), but it's a
@@ -696,32 +767,23 @@ func (s FgaService) CheckRelationships(ctx context.Context, tuples []ClientCheck
 		return message[:len(message)-1], nil
 	}
 
-	// Add correlation IDs to the tuples to check.
-	// Increment each correlation ID by 1, starting from 1.
-	mapCorrelationIDToTuple := make(map[string]ClientBatchCheckItem)
-	for idx := range tuplesToCheck {
-		correlationID := fmt.Sprintf("%d", idx+1)
-		tuplesToCheck[idx].CorrelationId = correlationID
-		mapCorrelationIDToTuple[correlationID] = tuplesToCheck[idx]
-	}
-
-	// Check all tuples that weren't found in the cache.
-	batchCheckRequest := ClientBatchCheckRequest{
-		Checks: tuplesToCheck,
-	}
-	batchResp, err := s.store.batchCheck(ctx, batchCheckRequest)
+	// Check everything that wasn't in the cache. The two groups are checked one
+	// after the other so one logical call still stays within the connection
+	// budget (see batchCheckMaxParallelRequests).
+	scoped := s.invalidation.readsScoped()
+	message, err := checkAndWriteBack(ctx, writeBack, cutoffs, scoped, message, tuplesToCheck, s.store.batchCheck)
 	if err != nil {
 		return nil, err
 	}
-
-	if batchResp == nil || batchResp.Result == nil || len(*batchResp.Result) == 0 {
-		return nil, errors.New("batch check response was nil or empty")
-	}
-
-	// Assemble result lines and fan out cache write-backs.
-	message = writeBack.buildResponseAndWriteBack(
-		ctx, message, *batchResp.Result, mapCorrelationIDToTuple, cutoffs, s.invalidation.readsScoped(),
+	// Counted here, not at lookup, so a failure of the ordinary batch above
+	// does not count checks that were never sent.
+	cacheHigherConsistency.Add(int64(len(recentToCheck)))
+	message, err = checkAndWriteBack(
+		ctx, writeBack, cutoffs, scoped, message, recentToCheck, s.store.batchCheckHigherConsistency,
 	)
+	if err != nil {
+		return nil, err
+	}
 
 	if len(message) < 1 {
 		// This shouldn't happen (*batchResp was checked for ==0 above with an
@@ -732,6 +794,46 @@ func (s FgaService) CheckRelationships(ctx context.Context, tuples []ClientCheck
 
 	// Trim the last newline and return.
 	return message[:len(message)-1], nil
+}
+
+// checkAndWriteBack runs one BatchCheck over items with the given check
+// function, appends the result lines to message and queues the cache
+// write-backs. It is a no-op for an empty items slice.
+func checkAndWriteBack(
+	ctx context.Context,
+	writeBack CacheLayer,
+	cutoffs invalidationCutoffs,
+	scoped bool,
+	message []byte,
+	items []ClientBatchCheckItem,
+	check func(context.Context, ClientBatchCheckRequest) (*openfga.BatchCheckResponse, error),
+) ([]byte, error) {
+	if len(items) == 0 {
+		return message, nil
+	}
+
+	// Add correlation IDs to the tuples to check.
+	// Increment each correlation ID by 1, starting from 1.
+	mapCorrelationIDToTuple := make(map[string]ClientBatchCheckItem, len(items))
+	for idx := range items {
+		correlationID := fmt.Sprintf("%d", idx+1)
+		items[idx].CorrelationId = correlationID
+		mapCorrelationIDToTuple[correlationID] = items[idx]
+	}
+
+	batchResp, err := check(ctx, ClientBatchCheckRequest{Checks: items})
+	if err != nil {
+		return nil, err
+	}
+
+	if batchResp == nil || batchResp.Result == nil || len(*batchResp.Result) == 0 {
+		return nil, errors.New("batch check response was nil or empty")
+	}
+
+	// Assemble result lines and fan out cache write-backs.
+	return writeBack.buildResponseAndWriteBack(
+		ctx, message, *batchResp.Result, mapCorrelationIDToTuple, cutoffs, scoped,
+	), nil
 }
 
 // ExtractCheckRequests extracts the check requests from our binary message

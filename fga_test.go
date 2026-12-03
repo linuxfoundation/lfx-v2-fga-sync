@@ -19,6 +19,7 @@ import (
 	. "github.com/openfga/go-sdk/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 // MockNatsKeyValue is a mock implementation of INatsKeyValue for testing
@@ -1836,4 +1837,167 @@ func TestWriteAndDeleteTuples_InvalidatesDespiteCancelledContext(t *testing.T) {
 	mockClient.AssertExpectations(t)
 	// This expectation failing means the detached-context guarantee was broken.
 	mockKV.AssertExpectations(t)
+}
+
+// TestCheckRelationshipsHigherConsistencyWindow covers when a check that has to
+// go to OpenFGA asks it to skip its own check cache: only while the applicable
+// invalidation marker is younger than the window, and only for the checks that
+// marker made stale.
+func TestCheckRelationshipsHigherConsistencyWindow(t *testing.T) {
+	const staleKey = "meeting:m1#viewer@user:a"
+	const unaffectedKey = "meeting:m1#viewer@user:b"
+	graph := platformGraph(t)
+
+	tests := []struct {
+		name       string
+		window     time.Duration
+		writeAge   time.Duration
+		wantNormal []string
+		wantHigher []string
+	}{
+		{
+			name:       "marker inside the window skips OpenFGA's cache",
+			window:     15 * time.Second,
+			writeAge:   2 * time.Second,
+			wantHigher: []string{staleKey},
+		},
+		{
+			name:       "marker older than the window uses OpenFGA's cache",
+			window:     15 * time.Second,
+			writeAge:   30 * time.Second,
+			wantNormal: []string{staleKey},
+		},
+		{
+			name:       "a zero window never skips OpenFGA's cache",
+			window:     0,
+			writeAge:   2 * time.Second,
+			wantNormal: []string{staleKey},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Now()
+			current := now.Add(-time.Hour)
+			e := newE2E(t, invalidationScoped, graph)
+			e.kv.SetClock(func() time.Time { return current })
+			e.svc = e.svc.withCheckCacheWindow(tt.window)
+			e.seed(staleKey, unaffectedKey)
+
+			current = now.Add(-tt.writeAge)
+			require.NoError(t, e.svc.DeleteTuple(context.Background(), "user:a", "participant", "meeting:m1"))
+
+			before := cacheHigherConsistency.Value()
+			normal := e.check(staleKey, unaffectedKey)
+			higher := e.fga.takeHigher()
+			assert.Equal(t, tt.wantNormal, normal, "checks sent to OpenFGA with default consistency")
+			assert.Equal(t, tt.wantHigher, higher, "checks sent to OpenFGA with higher consistency")
+			assert.Equal(t, int64(len(tt.wantHigher)), cacheHigherConsistency.Value()-before,
+				"cache_higher_consistency must count exactly the higher-consistency checks")
+		})
+	}
+}
+
+// TestCheckRelationshipsHigherConsistencyUnreadableMarker verifies the fail-safe
+// path: when the applicable invalidation marker cannot be read, the check is
+// treated as recent and skips OpenFGA's cache, while an unaffected user is
+// still served from the cache.
+func TestCheckRelationshipsHigherConsistencyUnreadableMarker(t *testing.T) {
+	const staleKey = "meeting:m1#viewer@user:a"
+	const unaffectedKey = "meeting:m1#viewer@user:b"
+	sr := useRecordingTracer(t)
+	e := newE2E(t, invalidationScoped, platformGraph(t))
+	e.svc = e.svc.withCheckCacheWindow(15 * time.Second)
+	e.seed(staleKey, unaffectedKey)
+	e.kv.failGet = func(key string) error {
+		if key == userMarkerKey("meeting", "user:a") {
+			return errors.New("kv glitch")
+		}
+		return nil
+	}
+
+	normal := e.check(staleKey, unaffectedKey)
+	higher := e.fga.takeHigher()
+	assert.Empty(t, normal, "no check may use OpenFGA's cache when the marker is unreadable")
+	assert.Equal(t, []string{staleKey}, higher, "the unreadable-marker check must skip OpenFGA's cache")
+
+	lookups := spansNamed(sr, "fga_sync.cache.lookup")
+	require.Len(t, lookups, 1)
+	assert.Equal(t, int64(1), spanIntAttrs(lookups[0])["fga_sync.cache.lookup.higher_consistency"],
+		"the lookup span must report how many checks skipped OpenFGA's cache")
+}
+
+// TestCheckRelationshipsHigherConsistencyCounterSkipsUnsentChecks verifies that
+// cache_higher_consistency only counts checks whose batch was actually sent:
+// when the ordinary batch fails first, the higher-consistency batch never runs.
+func TestCheckRelationshipsHigherConsistencyCounterSkipsUnsentChecks(t *testing.T) {
+	const recentKey = "meeting:m1#viewer@user:a"
+	const missKey = "meeting:m1#viewer@user:b"
+	now := time.Now()
+	current := now.Add(-time.Hour)
+	e := newE2E(t, invalidationScoped, platformGraph(t))
+	e.kv.SetClock(func() time.Time { return current })
+	e.svc = e.svc.withCheckCacheWindow(15 * time.Second)
+	e.seed(recentKey)
+
+	current = now.Add(-2 * time.Second)
+	require.NoError(t, e.svc.DeleteTuple(context.Background(), "user:a", "participant", "meeting:m1"))
+	e.fga.checkErr = errors.New("openfga unavailable")
+
+	reqs, err := e.svc.ExtractCheckRequests([]byte(recentKey + "\n" + missKey))
+	require.NoError(t, err)
+	before := cacheHigherConsistency.Value()
+	_, err = e.svc.CheckRelationships(context.Background(), reqs)
+
+	require.Error(t, err)
+	assert.Empty(t, e.fga.takeHigher(), "the higher-consistency batch must not run after the ordinary batch fails")
+	assert.Equal(t, before, cacheHigherConsistency.Value(), "unsent checks must not be counted")
+}
+
+// TestCheckRelationshipsHigherConsistencyAnswersAreCached verifies that the
+// answer from a higher-consistency check is written back like any other, so
+// the next check is served from the cache.
+func TestCheckRelationshipsHigherConsistencyAnswersAreCached(t *testing.T) {
+	const staleKey = "meeting:m1#viewer@user:a"
+	now := time.Now()
+	current := now.Add(-time.Hour)
+	e := newE2E(t, invalidationScoped, platformGraph(t))
+	e.kv.SetClock(func() time.Time { return current })
+	e.svc = e.svc.withCheckCacheWindow(15 * time.Second)
+	e.seed(staleKey)
+
+	current = now.Add(-2 * time.Second)
+	require.NoError(t, e.svc.DeleteTuple(context.Background(), "user:a", "participant", "meeting:m1"))
+
+	current = now.Add(-time.Second)
+	assert.Empty(t, e.check(staleKey))
+	assert.Equal(t, []string{staleKey}, e.fga.takeHigher(), "first check after the write skips OpenFGA's cache")
+
+	current = now
+	assert.Empty(t, e.check(staleKey))
+	assert.Empty(t, e.fga.takeHigher(), "second check is served from the cache")
+}
+
+func TestCheckCacheWindowFromEnv(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		set   bool
+		want  time.Duration
+	}{
+		{name: "unset uses the default", want: defaultCheckCacheWindow},
+		{name: "a duration is used", value: "20s", set: true, want: 20 * time.Second},
+		{name: "zero disables the window", value: "0", set: true, want: 0},
+		{name: "garbage falls back to the default", value: "soon", set: true, want: defaultCheckCacheWindow},
+		{name: "a negative value falls back to the default", value: "-5s", set: true, want: defaultCheckCacheWindow},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.set {
+				t.Setenv(checkCacheWindowEnv, tt.value)
+			} else {
+				t.Setenv(checkCacheWindowEnv, "")
+			}
+			assert.Equal(t, tt.want, checkCacheWindowFromEnv())
+		})
+	}
 }

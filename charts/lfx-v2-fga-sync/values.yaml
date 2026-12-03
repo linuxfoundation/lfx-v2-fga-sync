@@ -161,6 +161,12 @@ application:
   # (or on global) ignore scoped markers and serve revoked access from cache
   # for up to the cache TTL. See docs/fga-sync-contract.md (Cache Behavior).
   invalidationMode: global
+  # openfgaCheckCacheWindow is how long after a tuple write a check that has to
+  # go to OpenFGA asks it to skip its own check cache (HIGHER_CONSISTENCY), so a
+  # pre-write answer from OpenFGA's cache is not stored as current. Keep it above
+  # OpenFGA's checkQueryCache TTL (10s in the platform chart). "0" disables it.
+  # See docs/fga-sync-contract.md (OpenFGA's own check cache).
+  openfgaCheckCacheWindow: 15s
   # accessCheck controls the lfx.access_check.request and
   # lfx.access_check.read_tuples subscriptions. lfx-v2-indexer-service answers
   # both in the same queue group; set enabled to false only once it does in
