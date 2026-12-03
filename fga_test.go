@@ -19,6 +19,7 @@ import (
 	. "github.com/openfga/go-sdk/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 // MockNatsKeyValue is a mock implementation of INatsKeyValue for testing
@@ -1836,4 +1837,108 @@ func TestWriteAndDeleteTuples_InvalidatesDespiteCancelledContext(t *testing.T) {
 	mockClient.AssertExpectations(t)
 	// This expectation failing means the detached-context guarantee was broken.
 	mockKV.AssertExpectations(t)
+}
+
+// TestCheckRelationshipsHigherConsistencyWindow covers when a check that has to
+// go to OpenFGA asks it to skip its own check cache: only while the applicable
+// invalidation marker is younger than the window, and only for the checks that
+// marker made stale.
+func TestCheckRelationshipsHigherConsistencyWindow(t *testing.T) {
+	const staleKey = "meeting:m1#viewer@user:a"
+	const unaffectedKey = "meeting:m1#viewer@user:b"
+	graph := platformGraph(t)
+
+	tests := []struct {
+		name       string
+		window     time.Duration
+		writeAge   time.Duration
+		wantNormal []string
+		wantHigher []string
+	}{
+		{
+			name:       "marker inside the window skips OpenFGA's cache",
+			window:     15 * time.Second,
+			writeAge:   2 * time.Second,
+			wantHigher: []string{staleKey},
+		},
+		{
+			name:       "marker older than the window uses OpenFGA's cache",
+			window:     15 * time.Second,
+			writeAge:   30 * time.Second,
+			wantNormal: []string{staleKey},
+		},
+		{
+			name:       "a zero window never skips OpenFGA's cache",
+			window:     0,
+			writeAge:   2 * time.Second,
+			wantNormal: []string{staleKey},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Now()
+			current := now.Add(-time.Hour)
+			e := newE2E(t, invalidationScoped, graph)
+			e.kv.SetClock(func() time.Time { return current })
+			e.svc = e.svc.withCheckCacheWindow(tt.window)
+			e.seed(staleKey, unaffectedKey)
+
+			current = now.Add(-tt.writeAge)
+			require.NoError(t, e.svc.DeleteTuple(context.Background(), "user:a", "participant", "meeting:m1"))
+
+			normal := e.check(staleKey, unaffectedKey)
+			higher := e.fga.takeHigher()
+			assert.Equal(t, tt.wantNormal, normal, "checks sent to OpenFGA with default consistency")
+			assert.Equal(t, tt.wantHigher, higher, "checks sent to OpenFGA with higher consistency")
+		})
+	}
+}
+
+// TestCheckRelationshipsHigherConsistencyAnswersAreCached verifies that the
+// answer from a higher-consistency check is written back like any other, so
+// the next check is served from the cache.
+func TestCheckRelationshipsHigherConsistencyAnswersAreCached(t *testing.T) {
+	const staleKey = "meeting:m1#viewer@user:a"
+	now := time.Now()
+	current := now.Add(-time.Hour)
+	e := newE2E(t, invalidationScoped, platformGraph(t))
+	e.kv.SetClock(func() time.Time { return current })
+	e.svc = e.svc.withCheckCacheWindow(15 * time.Second)
+	e.seed(staleKey)
+
+	current = now.Add(-2 * time.Second)
+	require.NoError(t, e.svc.DeleteTuple(context.Background(), "user:a", "participant", "meeting:m1"))
+
+	current = now.Add(-time.Second)
+	assert.Empty(t, e.check(staleKey))
+	assert.Equal(t, []string{staleKey}, e.fga.takeHigher(), "first check after the write skips OpenFGA's cache")
+
+	current = now
+	assert.Empty(t, e.check(staleKey))
+	assert.Empty(t, e.fga.takeHigher(), "second check is served from the cache")
+}
+
+func TestCheckCacheWindowFromEnv(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		set   bool
+		want  time.Duration
+	}{
+		{name: "unset uses the default", want: defaultCheckCacheWindow},
+		{name: "a duration is used", value: "20s", set: true, want: 20 * time.Second},
+		{name: "zero disables the window", value: "0", set: true, want: 0},
+		{name: "garbage falls back to the default", value: "soon", set: true, want: defaultCheckCacheWindow},
+		{name: "a negative value falls back to the default", value: "-5s", set: true, want: defaultCheckCacheWindow},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.set {
+				t.Setenv(checkCacheWindowEnv, tt.value)
+			} else {
+				t.Setenv(checkCacheWindowEnv, "")
+			}
+			assert.Equal(t, tt.want, checkCacheWindowFromEnv())
+		})
+	}
 }

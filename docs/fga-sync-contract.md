@@ -484,6 +484,24 @@ after it has drained. And the follow-up flush runs in the announcing replica, so
 if that replica exits within 15 seconds of announcing, or the follow-up gives up,
 write `inv` once the rollout has drained.
 
+### OpenFGA's own check cache
+
+OpenFGA can keep its own check-query cache (`checkQueryCache` in the platform
+chart, 10s TTL). A tuple write does not invalidate it, so for up to that TTL a
+check can still return the answer from before the write. fga-sync would then
+store that answer as current, and it would be served until the entry expires or
+a later marker makes it stale.
+
+To close that gap without giving up OpenFGA's cache in general, a check that has
+to go to OpenFGA is sent with `HIGHER_CONSISTENCY`, which skips OpenFGA's check
+cache, when the invalidation marker that applies to it is younger than
+`OPENFGA_CHECK_CACHE_WINDOW` (default `15s`: the 10s TTL plus margin for clock
+skew and slow requests). Every other check, including every check that misses
+the cache once the marker is older than the window, uses OpenFGA's cache as
+before. Cache hits are never affected. Set the variable to `0` to turn this off,
+and raise it if OpenFGA's check cache TTL is raised. An unreadable marker counts
+as recent.
+
 ### Debugging cache behavior
 
 - Counters at `/debug/vars`: `cache_hits`, `cache_misses`, `cache_stale_hits`,

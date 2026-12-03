@@ -134,6 +134,11 @@ type cacheLookupOutcome struct {
 	hitLine    []byte
 	// staleBy names the marker that made a stale hit stale; empty otherwise.
 	staleBy markerKind
+	// recent is set by the caller when the check's invalidation marker is
+	// young enough that OpenFGA's own check cache may still hold the pre-write
+	// answer. It only matters when needsCheck is set. See
+	// FgaService.withCheckCacheWindow.
+	recent bool
 }
 
 // CacheLayer wraps the JetStream KV bucket and owns all cache operations:

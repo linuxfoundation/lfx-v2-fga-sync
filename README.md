@@ -178,6 +178,7 @@ make helm-install-local
 | `OPENFGA_AUTH_MODEL_ID` | OpenFGA authorization model ID | - | Yes |
 | `CACHE_BUCKET` | JetStream KeyValue bucket name | `fga-sync-cache` | No |
 | `USE_CACHE` | Whether to try to use cache for access checks | `false` | No |
+| `OPENFGA_CHECK_CACHE_WINDOW` | How long after an invalidation marker a check that must go to OpenFGA skips OpenFGA's own check cache (`HIGHER_CONSISTENCY`); should exceed OpenFGA's check cache TTL. `0` disables (see `docs/fga-sync-contract.md`) | `15s` | No |
 | `INVALIDATION_MODE` | Cache invalidation scoping: `global`, `read-scoped`, or `scoped` (see `docs/fga-sync-contract.md`) | `global` | No |
 | `ACCESS_CHECK_ENABLED` | Whether to subscribe to `lfx.access_check.request` and `lfx.access_check.read_tuples`; a value that does not parse as a boolean keeps them on | `true` | No |
 | `PORT` | HTTP server port | `8080` | No |

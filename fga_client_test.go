@@ -16,6 +16,7 @@ import (
 
 	openfga "github.com/openfga/go-sdk"
 	. "github.com/openfga/go-sdk/client"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -161,4 +162,49 @@ func TestFgaHTTPClientEnforcesTimeout(t *testing.T) {
 	require.Error(t, err, "expected the client's Timeout to abort a call to a server that never responds")
 	require.Lessf(t, time.Since(start), 5*time.Second,
 		"call took %s to time out, want it bounded by the client's short test Timeout", time.Since(start))
+}
+
+// TestFgaAdapterBatchCheckHigherConsistency verifies only the higher-consistency
+// variant asks OpenFGA to skip its check cache; the plain BatchCheck leaves the
+// preference unset.
+func TestFgaAdapterBatchCheckHigherConsistency(t *testing.T) {
+	tests := []struct {
+		name            string
+		call            func(FgaAdapter, context.Context, ClientBatchCheckRequest) (*openfga.BatchCheckResponse, error)
+		wantConsistency any
+	}{
+		{
+			name:            "BatchCheck leaves consistency unset",
+			call:            FgaAdapter.BatchCheck,
+			wantConsistency: nil,
+		},
+		{
+			name:            "BatchCheckHigherConsistency sets HIGHER_CONSISTENCY",
+			call:            FgaAdapter.BatchCheckHigherConsistency,
+			wantConsistency: "HIGHER_CONSISTENCY",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				result := map[string]openfga.BatchCheckSingleResult{"1": {Allowed: openfga.PtrBool(true)}}
+				w.Header().Set("Content-Type", "application/json")
+				require.NoError(t, json.NewEncoder(w).Encode(openfga.BatchCheckResponse{Result: &result}))
+			}))
+			defer server.Close()
+
+			sdkClient, err := NewSdkClient(&ClientConfiguration{ApiUrl: server.URL, StoreId: "01GXSB9YR785C4FYS3C0RTG7B2"})
+			require.NoError(t, err)
+			adapter := FgaAdapter{OpenFgaClient: *sdkClient}
+
+			_, err = tt.call(adapter, context.Background(), ClientBatchCheckRequest{Checks: []ClientBatchCheckItem{
+				{User: "user:a", Relation: "viewer", Object: "meeting:m1", CorrelationId: "1"},
+			}})
+			require.NoError(t, err)
+			require.NotNil(t, body)
+			assert.Equal(t, tt.wantConsistency, body["consistency"])
+		})
+	}
 }

@@ -352,6 +352,20 @@ func (s TupleStore) batchCheck(ctx context.Context, req ClientBatchCheckRequest)
 	return resp, nil
 }
 
+// batchCheckHigherConsistency is batchCheck with OpenFGA's HIGHER_CONSISTENCY
+// preference, which bypasses OpenFGA's own check cache.
+func (s TupleStore) batchCheckHigherConsistency(
+	ctx context.Context,
+	req ClientBatchCheckRequest,
+) (*openfga.BatchCheckResponse, error) {
+	resp, err := s.client.BatchCheckHigherConsistency(ctx, req)
+	if err != nil {
+		recordSpanError(ctx, err)
+		return nil, err
+	}
+	return resp, nil
+}
+
 // extractInvalidTuple extracts the tuple string from an OpenFGA validation error.
 // Returns the tuple string (e.g. "object:id#relation@user:id") and true if the
 // error is a validation_error containing an invalid tuple message.
