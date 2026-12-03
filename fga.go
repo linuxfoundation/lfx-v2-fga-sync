@@ -310,16 +310,21 @@ func (s FgaService) announceModelOrDegrade(ctx context.Context) FgaService {
 	}
 }
 
-// recordLookupOutcomes sets the hit, stale-hit and miss counts on a
+// recordLookupOutcomes sets the hit, stale-hit, miss and higher-consistency counts on a
 // fga_sync.cache.lookup span. Stale hits are also broken down by the marker
 // that caused them, so a burst can be told apart as a scoped write (type or
 // user marker) or a global one.
-func recordLookupOutcomes(span trace.Span, hits, staleHits, misses int, staleByKind map[markerKind]int) {
+func recordLookupOutcomes(
+	span trace.Span, hits, staleHits, misses, higherConsistency int, staleByKind map[markerKind]int,
+) {
 	span.SetAttributes(
 		attribute.Int("fga_sync.cache.lookup.hits", hits),
 		attribute.Int("fga_sync.cache.lookup.stale_hits", staleHits),
 		attribute.Int("fga_sync.cache.lookup.misses", misses),
 	)
+	if higherConsistency > 0 {
+		span.SetAttributes(attribute.Int("fga_sync.cache.lookup.higher_consistency", higherConsistency))
+	}
 	for _, kind := range staleMarkerKinds {
 		if n := staleByKind[kind]; n > 0 {
 			span.SetAttributes(attribute.Int("fga_sync.cache.lookup.stale_hits."+string(kind), n))
@@ -744,7 +749,8 @@ func (s FgaService) CheckRelationships(ctx context.Context, tuples []ClientCheck
 			}
 			message = append(message, outcome.hitLine...)
 		}
-		recordLookupOutcomes(lookupSpan, hits, staleHits, misses, staleByKind)
+		cacheHigherConsistency.Add(int64(len(recentToCheck)))
+		recordLookupOutcomes(lookupSpan, hits, staleHits, misses, len(recentToCheck), staleByKind)
 		lookupSpan.End()
 	}
 

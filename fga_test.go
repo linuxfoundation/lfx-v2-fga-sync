@@ -1886,10 +1886,13 @@ func TestCheckRelationshipsHigherConsistencyWindow(t *testing.T) {
 			current = now.Add(-tt.writeAge)
 			require.NoError(t, e.svc.DeleteTuple(context.Background(), "user:a", "participant", "meeting:m1"))
 
+			before := cacheHigherConsistency.Value()
 			normal := e.check(staleKey, unaffectedKey)
 			higher := e.fga.takeHigher()
 			assert.Equal(t, tt.wantNormal, normal, "checks sent to OpenFGA with default consistency")
 			assert.Equal(t, tt.wantHigher, higher, "checks sent to OpenFGA with higher consistency")
+			assert.Equal(t, int64(len(tt.wantHigher)), cacheHigherConsistency.Value()-before,
+				"cache_higher_consistency must count exactly the higher-consistency checks")
 		})
 	}
 }
@@ -1901,6 +1904,7 @@ func TestCheckRelationshipsHigherConsistencyWindow(t *testing.T) {
 func TestCheckRelationshipsHigherConsistencyUnreadableMarker(t *testing.T) {
 	const staleKey = "meeting:m1#viewer@user:a"
 	const unaffectedKey = "meeting:m1#viewer@user:b"
+	sr := useRecordingTracer(t)
 	e := newE2E(t, invalidationScoped, platformGraph(t))
 	e.svc = e.svc.withCheckCacheWindow(15 * time.Second)
 	e.seed(staleKey, unaffectedKey)
@@ -1915,6 +1919,11 @@ func TestCheckRelationshipsHigherConsistencyUnreadableMarker(t *testing.T) {
 	higher := e.fga.takeHigher()
 	assert.Empty(t, normal, "no check may use OpenFGA's cache when the marker is unreadable")
 	assert.Equal(t, []string{staleKey}, higher, "the unreadable-marker check must skip OpenFGA's cache")
+
+	lookups := spansNamed(sr, "fga_sync.cache.lookup")
+	require.Len(t, lookups, 1)
+	assert.Equal(t, int64(1), spanIntAttrs(lookups[0])["fga_sync.cache.lookup.higher_consistency"],
+		"the lookup span must report how many checks skipped OpenFGA's cache")
 }
 
 // TestCheckRelationshipsHigherConsistencyAnswersAreCached verifies that the

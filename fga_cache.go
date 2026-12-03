@@ -62,6 +62,10 @@ var (
 	cacheHits      *expvar.Int
 	cacheStaleHits *expvar.Int
 	cacheMisses    *expvar.Int
+	// cacheHigherConsistency counts checks sent to OpenFGA with
+	// HIGHER_CONSISTENCY (bypassing its check cache) because a recent
+	// invalidation marker applied to them. See withCheckCacheWindow.
+	cacheHigherConsistency *expvar.Int
 	// The key format and the last-invalidation marker semantics in this file are
 	// duplicated in lfx-v2-indexer-service/internal/infrastructure/fgacache/keys.go
 	// and natskv.go. While both services read or write the same cache they must
@@ -95,6 +99,7 @@ func init() {
 	cacheHits = expvar.NewInt("cache_hits")
 	cacheStaleHits = expvar.NewInt("cache_stale_hits")
 	cacheMisses = expvar.NewInt("cache_misses")
+	cacheHigherConsistency = expvar.NewInt("cache_higher_consistency")
 }
 
 // withCacheOpSlot runs fn while holding a slot in the service-wide KV budget

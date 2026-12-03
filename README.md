@@ -323,6 +323,7 @@ The service exposes metrics via expvar at `/debug/vars`:
 - `cache_hits` - Number of successful cache lookups
 - `cache_stale_hits` - Number of stale cache entries detected and rechecked
 - `cache_misses` - Number of cache misses requiring OpenFGA queries
+- `cache_higher_consistency` - Number of checks sent to OpenFGA with `HIGHER_CONSISTENCY` (skipping its own check cache) because a recent invalidation marker applied
 - `sync_ack` - Access mutations successfully acknowledged
 - `sync_transient_attempts` - Access mutation attempts left for redelivery
 - `sync_terminal` - Invalid access mutations successfully terminated

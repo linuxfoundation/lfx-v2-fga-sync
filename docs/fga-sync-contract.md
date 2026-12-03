@@ -511,6 +511,8 @@ as recent.
   `datastore_query_count: 0` right after the write, and see
   "OpenFGA's own check cache" above.
 - Counters at `/debug/vars`: `cache_hits`, `cache_misses`, `cache_stale_hits`,
+  `cache_higher_consistency` (checks that skipped OpenFGA's check cache; divide
+  by `cache_misses` + `cache_stale_hits` for the share),
   `cache_invalidations_global`, `cache_invalidations_scoped`,
   `cache_write_backs_fenced`. A high global count in
   `scoped` mode means writes are not being scoped; check the logs for
