@@ -1894,6 +1894,29 @@ func TestCheckRelationshipsHigherConsistencyWindow(t *testing.T) {
 	}
 }
 
+// TestCheckRelationshipsHigherConsistencyUnreadableMarker verifies the fail-safe
+// path: when the applicable invalidation marker cannot be read, the check is
+// treated as recent and skips OpenFGA's cache, while an unaffected user is
+// still served from the cache.
+func TestCheckRelationshipsHigherConsistencyUnreadableMarker(t *testing.T) {
+	const staleKey = "meeting:m1#viewer@user:a"
+	const unaffectedKey = "meeting:m1#viewer@user:b"
+	e := newE2E(t, invalidationScoped, platformGraph(t))
+	e.svc = e.svc.withCheckCacheWindow(15 * time.Second)
+	e.seed(staleKey, unaffectedKey)
+	e.kv.failGet = func(key string) error {
+		if key == userMarkerKey("meeting", "user:a") {
+			return errors.New("kv glitch")
+		}
+		return nil
+	}
+
+	normal := e.check(staleKey, unaffectedKey)
+	higher := e.fga.takeHigher()
+	assert.Empty(t, normal, "no check may use OpenFGA's cache when the marker is unreadable")
+	assert.Equal(t, []string{staleKey}, higher, "the unreadable-marker check must skip OpenFGA's cache")
+}
+
 // TestCheckRelationshipsHigherConsistencyAnswersAreCached verifies that the
 // answer from a higher-consistency check is written back like any other, so
 // the next check is served from the cache.
