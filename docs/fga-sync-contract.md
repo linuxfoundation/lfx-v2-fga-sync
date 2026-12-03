@@ -504,6 +504,12 @@ as recent.
 
 ### Debugging cache behavior
 
+- A stale hit is the cache correctly rejecting an entry older than a marker. It is
+  not a wrong value being served. A wrong value cached as fresh (for example an
+  answer taken from OpenFGA's own check cache just before a write) does not show
+  in `cache_stale_hits`; look for an OpenFGA check log line with
+  `datastore_query_count: 0` right after the write, and see
+  "OpenFGA's own check cache" above.
 - Counters at `/debug/vars`: `cache_hits`, `cache_misses`, `cache_stale_hits`,
   `cache_invalidations_global`, `cache_invalidations_scoped`,
   `cache_write_backs_fenced`. A high global count in

@@ -305,7 +305,7 @@ latency in the target environment.
 2. **Cache Values**: raw `true` / `false` strings; freshness comes from NATS KV entry timestamps
 3. **Cache Invalidation**: timestamp markers written after OpenFGA writes: global `inv`, or narrower per-type and per-user markers when `INVALIDATION_MODE=scoped`
 4. **Cache TTL**: Configurable via JetStream bucket settings
-5. **Fallback**: Direct OpenFGA queries on cache miss or stale hit
+5. **Fallback**: Direct OpenFGA queries on cache miss or stale hit. A check made while an applicable invalidation marker is younger than `OPENFGA_CHECK_CACHE_WINDOW` also skips OpenFGA's own check cache (`HIGHER_CONSISTENCY`), so a pre-write answer is not stored as fresh
 
 ## 🛡️ Security
 
