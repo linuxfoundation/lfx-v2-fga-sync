@@ -850,6 +850,8 @@ type recordingFga struct {
 	writes     []ClientWriteRequest
 	readTuples []openfga.Tuple
 	writeErr   error
+	// checkErr, when set, makes BatchCheck fail without recording any check.
+	checkErr error
 }
 
 func (r *recordingFga) Read(context.Context, ClientReadRequest, ClientReadOptions) (*ClientReadResponse, error) {
@@ -868,6 +870,9 @@ func (r *recordingFga) Write(_ context.Context, req ClientWriteRequest, _ Client
 func (r *recordingFga) BatchCheck(_ context.Context, req ClientBatchCheckRequest) (*openfga.BatchCheckResponse, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.checkErr != nil {
+		return nil, r.checkErr
+	}
 	result := make(map[string]openfga.BatchCheckSingleResult, len(req.Checks))
 	for _, check := range req.Checks {
 		r.checked = append(r.checked, check.Object+"#"+check.Relation+"@"+check.User)

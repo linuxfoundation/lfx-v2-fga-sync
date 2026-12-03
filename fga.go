@@ -313,7 +313,9 @@ func (s FgaService) announceModelOrDegrade(ctx context.Context) FgaService {
 // recordLookupOutcomes sets the hit, stale-hit, miss and higher-consistency counts on a
 // fga_sync.cache.lookup span. Stale hits are also broken down by the marker
 // that caused them, so a burst can be told apart as a scoped write (type or
-// user marker) or a global one.
+// user marker) or a global one. higherConsistency is the number of checks
+// routed to the higher-consistency path at lookup time; the
+// cache_higher_consistency counter only counts those actually sent.
 func recordLookupOutcomes(
 	span trace.Span, hits, staleHits, misses, higherConsistency int, staleByKind map[markerKind]int,
 ) {
@@ -749,7 +751,6 @@ func (s FgaService) CheckRelationships(ctx context.Context, tuples []ClientCheck
 			}
 			message = append(message, outcome.hitLine...)
 		}
-		cacheHigherConsistency.Add(int64(len(recentToCheck)))
 		recordLookupOutcomes(lookupSpan, hits, staleHits, misses, len(recentToCheck), staleByKind)
 		lookupSpan.End()
 	}
@@ -774,6 +775,9 @@ func (s FgaService) CheckRelationships(ctx context.Context, tuples []ClientCheck
 	if err != nil {
 		return nil, err
 	}
+	// Counted here, not at lookup, so a failure of the ordinary batch above
+	// does not count checks that were never sent.
+	cacheHigherConsistency.Add(int64(len(recentToCheck)))
 	message, err = checkAndWriteBack(
 		ctx, writeBack, cutoffs, scoped, message, recentToCheck, s.store.batchCheckHigherConsistency,
 	)

@@ -1926,6 +1926,33 @@ func TestCheckRelationshipsHigherConsistencyUnreadableMarker(t *testing.T) {
 		"the lookup span must report how many checks skipped OpenFGA's cache")
 }
 
+// TestCheckRelationshipsHigherConsistencyCounterSkipsUnsentChecks verifies that
+// cache_higher_consistency only counts checks whose batch was actually sent:
+// when the ordinary batch fails first, the higher-consistency batch never runs.
+func TestCheckRelationshipsHigherConsistencyCounterSkipsUnsentChecks(t *testing.T) {
+	const recentKey = "meeting:m1#viewer@user:a"
+	const missKey = "meeting:m1#viewer@user:b"
+	now := time.Now()
+	current := now.Add(-time.Hour)
+	e := newE2E(t, invalidationScoped, platformGraph(t))
+	e.kv.SetClock(func() time.Time { return current })
+	e.svc = e.svc.withCheckCacheWindow(15 * time.Second)
+	e.seed(recentKey)
+
+	current = now.Add(-2 * time.Second)
+	require.NoError(t, e.svc.DeleteTuple(context.Background(), "user:a", "participant", "meeting:m1"))
+	e.fga.checkErr = errors.New("openfga unavailable")
+
+	reqs, err := e.svc.ExtractCheckRequests([]byte(recentKey + "\n" + missKey))
+	require.NoError(t, err)
+	before := cacheHigherConsistency.Value()
+	_, err = e.svc.CheckRelationships(context.Background(), reqs)
+
+	require.Error(t, err)
+	assert.Empty(t, e.fga.takeHigher(), "the higher-consistency batch must not run after the ordinary batch fails")
+	assert.Equal(t, before, cacheHigherConsistency.Value(), "unsent checks must not be counted")
+}
+
 // TestCheckRelationshipsHigherConsistencyAnswersAreCached verifies that the
 // answer from a higher-consistency check is written back like any other, so
 // the next check is served from the cache.
