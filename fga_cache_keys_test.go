@@ -23,8 +23,11 @@ import (
 // for byte with lfx-v2-indexer-service.
 type cacheKeyGolden struct {
 	InvalidationKey string `json:"invalidation_key"`
+	ModelID         string `json:"model_id"`
 	Cases           []struct {
-		Name     string `json:"name"`
+		Name string `json:"name"`
+		// ModelID overrides the top-level model ID for this case.
+		ModelID  string `json:"model_id"`
 		Object   string `json:"object"`
 		Relation string `json:"relation"`
 		User     string `json:"user"`
@@ -86,11 +89,15 @@ func TestCacheKeyMatchesGolden(t *testing.T) {
 
 	for _, tc := range golden.Cases {
 		t.Run(tc.Name, func(t *testing.T) {
-			got := "rel." + cacheKeyEncoder.EncodeToString([]byte(tc.Object+"#"+tc.Relation+"@"+tc.User))
+			modelID := golden.ModelID
+			if tc.ModelID != "" {
+				modelID = tc.ModelID
+			}
+			got := cacheKey(modelID, tc.Object+"#"+tc.Relation+"@"+tc.User)
 			assert.Equal(t, tc.Want, got)
 
 			kv := &keyRecordingKV{}
-			cache := CacheLayer{bucket: kv}
+			cache := CacheLayer{bucket: kv, modelID: modelID}
 			tuple := client.ClientBatchCheckItem{Object: tc.Object, Relation: tc.Relation, User: tc.User}
 
 			cache.lookupEntry(context.Background(), tuple, invalidationCutoff{})
@@ -109,7 +116,7 @@ func TestCacheKeyMatchesGolden(t *testing.T) {
 // 4096-byte control-line limit, even for a direct get, whose subject carries
 // the key.
 func TestCacheKeyBoundForLongestAcceptedLine(t *testing.T) {
-	const maxKeyBytes = 1643 // "rel." + base32 (no padding) of maxRelationKeyBytes
+	const maxKeyBytes = 1670 // "rel.", a 26-byte model ID, ".", then base32 (no padding) of maxRelationKeyBytes
 	directGetPrefix := "$JS.API.DIRECT.GET.KV_" + constants.KVBucketNameSyncCache + "."
 
 	lines := map[string]string{
@@ -126,13 +133,14 @@ func TestCacheKeyBoundForLongestAcceptedLine(t *testing.T) {
 			require.NoError(t, err, "line must be accepted")
 
 			kv := &keyRecordingKV{}
-			cache := CacheLayer{bucket: kv}
+			cache := CacheLayer{bucket: kv, modelID: testModelA}
 			tuple := client.ClientBatchCheckItem{Object: req.Object, Relation: req.Relation, User: req.User}
 			cache.lookupEntry(context.Background(), tuple, invalidationCutoff{})
 			result := map[string]openfga.BatchCheckSingleResult{"1": {Allowed: openfga.PtrBool(true)}}
 			cache.buildResponseAndWriteBack(context.Background(), nil, result,
 				map[string]client.ClientBatchCheckItem{"1": tuple}, invalidationCutoffs{}, false)
 
+			require.Len(t, kv.puts, 1, "the entry is written back")
 			for _, key := range append(kv.gets, kv.puts...) {
 				assert.LessOrEqual(t, len(key), maxKeyBytes)
 				assert.Less(t, len(directGetPrefix+key), 4096/2)

@@ -72,6 +72,8 @@
     "expvar",
     "01K1H4TFHDSBCZVZ5EP6HHDWE6",
     "01K1GTJZW163H839J3YZHD8ZRY",
+    "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    "01BX5ZZKBKACTAV9WEVGEMMVRZ",
     "stretchr",
     "pipefail",
     "slsa",
@@ -141,6 +143,7 @@
         "traceparent",
         "tracestate",
         "INTERNALERRORCODE",
+        "CONSISTENCYPREFERENCE",
         "noctx",
         "natsgo",
         "tracetest",
@@ -153,7 +156,8 @@
         "GXSB",
         "Greaterf",
         "Equalf",
-        "Lessf"
+        "Lessf",
+        "HJKMNP"
       ]
     },
     {

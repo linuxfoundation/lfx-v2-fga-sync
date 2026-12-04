@@ -301,7 +301,9 @@ latency in the target environment.
 
 ### Caching Strategy
 
-1. **Cache Key Format**: `rel.{base32-encoded-relation}`
+1. **Cache Key Format**: `rel.{model-id}.{base32-encoded-relation}`, so a replica only reads answers
+   computed under its own authorization model (`OPENFGA_AUTH_MODEL_ID`). Without a well-formed model ID,
+   a replica reads and writes no cache entries but still writes invalidation markers
 2. **Cache Values**: raw `true` / `false` strings; freshness comes from NATS KV entry timestamps
 3. **Cache Invalidation**: timestamp markers written after OpenFGA writes: global `inv`, or narrower per-type and per-user markers when `INVALIDATION_MODE=scoped`
 4. **Cache TTL**: Configurable via JetStream bucket settings

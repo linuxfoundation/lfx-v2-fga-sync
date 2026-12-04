@@ -85,9 +85,9 @@ func TestCheckRelationshipsMixedCacheOutcomes(t *testing.T) {
 	now := time.Now()
 	invalidatedBefore := now.Add(-time.Hour)
 
-	hitKey := "rel." + cacheKeyEncoder.EncodeToString([]byte("obj1#viewer@user:userA"))
-	staleKey := "rel." + cacheKeyEncoder.EncodeToString([]byte("obj3#viewer@user:userC"))
-	errKey := "rel." + cacheKeyEncoder.EncodeToString([]byte("obj4#viewer@user:userD"))
+	hitKey := cacheKey(testModelA, "obj1#viewer@user:userA")
+	staleKey := cacheKey(testModelA, "obj3#viewer@user:userC")
+	errKey := cacheKey(testModelA, "obj4#viewer@user:userD")
 	// obj2 is a deliberate miss: no entry, no configured error.
 
 	kv := &perKeyErrorKV{
@@ -116,7 +116,7 @@ func TestCheckRelationshipsMixedCacheOutcomes(t *testing.T) {
 			},
 		}, nil)
 
-	service := newFgaService(fgaClient, kv, true)
+	service := newFgaService(fgaClient, kv, true).withModelGuard(testModelA)
 
 	tuples := []ClientCheckRequest{
 		{User: "user:userA", Relation: "viewer", Object: "obj1"},
@@ -169,7 +169,7 @@ func TestCheckRelationshipsMeetingAccessAllowedAndDenied(t *testing.T) {
 			},
 		}, nil)
 
-	service := newFgaService(fgaClient, kv, true)
+	service := newFgaService(fgaClient, kv, true).withModelGuard(testModelA)
 
 	tuples := []ClientCheckRequest{
 		// Stands in for a meeting registrant/participant/rsvp: the check is
@@ -208,9 +208,7 @@ func TestCheckRelationshipsMeetingAccessAllowedAndDenied(t *testing.T) {
 func TestCheckRelationshipsRevokedAccessOverridesStaleCache(t *testing.T) {
 	now := time.Now()
 	invalidatedBefore := now.Add(-time.Hour)
-	staleKey := "rel." + cacheKeyEncoder.EncodeToString(
-		[]byte("v1_meeting:79915658043#viewer@user:userA"),
-	)
+	staleKey := cacheKey(testModelA, "v1_meeting:79915658043#viewer@user:userA")
 
 	kv := &perKeyErrorKV{
 		entries: map[string]jetstream.KeyValueEntry{
@@ -230,7 +228,7 @@ func TestCheckRelationshipsRevokedAccessOverridesStaleCache(t *testing.T) {
 			},
 		}, nil)
 
-	service := newFgaService(fgaClient, kv, true)
+	service := newFgaService(fgaClient, kv, true).withModelGuard(testModelA)
 
 	tuples := []ClientCheckRequest{
 		{User: "user:userA", Relation: "viewer", Object: "v1_meeting:79915658043"},
@@ -349,7 +347,7 @@ func TestCheckRelationshipsBoundsCacheLookupConcurrency(t *testing.T) {
 		On("BatchCheck", mock.Anything, mock.Anything).
 		Return(&openfga.BatchCheckResponse{Result: &expectedResults}, nil)
 
-	service := newFgaService(fgaClient, kv, true)
+	service := newFgaService(fgaClient, kv, true).withModelGuard(testModelA)
 
 	start := time.Now()
 	result, err := service.CheckRelationships(context.Background(), tuples)
@@ -392,7 +390,7 @@ func TestAppendToMessageBoundsCachePutConcurrency(t *testing.T) {
 	const tupleCount = cacheLookupConcurrency * 3
 
 	kv := &concurrencyTrackingKV{sleep: 20 * time.Millisecond}
-	service := newFgaService(nil, kv, false)
+	service := newFgaService(nil, kv, false).withModelGuard(testModelA)
 
 	result := make(map[string]openfga.BatchCheckSingleResult, tupleCount)
 	mapCorrelationIDToTuple := make(map[string]ClientBatchCheckItem, tupleCount)
@@ -453,13 +451,13 @@ func TestCheckRelationshipsBoundsServiceWideCacheConcurrency(t *testing.T) {
 			tuples = append(tuples, tuple)
 
 			relationKey := object + "#viewer@" + user
-			cacheKey := "rel." + cacheKeyEncoder.EncodeToString([]byte(relationKey))
-			kv.entries[cacheKey] = fixedEntry{value: []byte("true"), created: time.Now().Add(-time.Minute)}
+			key := cacheKey(testModelA, relationKey)
+			kv.entries[key] = fixedEntry{value: []byte("true"), created: time.Now().Add(-time.Minute)}
 		}
 		requestTuples[r] = tuples
 	}
 
-	service := newFgaService(nil, kv, true)
+	service := newFgaService(nil, kv, true).withModelGuard(testModelA)
 
 	var wg sync.WaitGroup
 	for r := range concurrentRequests {

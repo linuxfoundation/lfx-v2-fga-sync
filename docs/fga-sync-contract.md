@@ -311,7 +311,7 @@ fga-sync caches access check results in a NATS JetStream KV bucket (`fga-sync-ca
 
 | Aspect | Detail |
 | --- | --- |
-| Cache key | Base32-encoded relation tuple `rel.{encoded-relation}` |
+| Cache key | `rel.{model-id}.{encoded-relation}`: the replica's authorization model ID (`OPENFGA_AUTH_MODEL_ID`, a 26-character ULID), then the base32-encoded (no padding) relation tuple, at most 1,670 bytes. An answer cached under one model is never read under another. A replica without a well-formed model ID reads and writes no entries but still writes invalidation markers. Keys written before this format have no model ID and are never read; they expire with the bucket's max age |
 | Cache value | Raw text boolean: `true` or `false`; freshness uses the NATS KV entry timestamp |
 | Invalidation | Writes bump `inv` (global) or, in `scoped` mode, narrower markers; see [Invalidation scoping](#invalidation-scoping). A cached entry older than any marker that applies to it is stale. A check's answers are not cached if a marker that applies to them moves while the check runs; if they were already written and cannot all be deleted, `inv` is bumped instead |
 | Stale handling | Stale hits are counted separately at `/debug/vars` and then rechecked against OpenFGA |
@@ -357,7 +357,7 @@ not define, a tuple with a condition, a malformed object, or a scoped marker tha
 fails to write. A batch touching more than 32 (type, user) pairs folds user
 markers into type markers.
 
-The cache key format and the `inv` key are unchanged. Per-object scoping is not
+Scoping does not change the cache key or the `inv` key. Per-object scoping is not
 done: a marker covers every object of its type.
 
 #### `INVALIDATION_MODE`
@@ -437,16 +437,17 @@ roll out `read-scoped` everywhere first, as above, so no replica without it is
 writing scoped markers. The `global` and `read-scoped` modes need nothing here,
 because every write already bumps `inv`.
 
-A model bump costs one global cache flush, which is deliberate: the cache key
-does not include the model ID, so entries computed under the old model may be
-wrong under the new one.
+A model bump costs one global cache flush. The cache key includes the model ID,
+so new-model replicas never read entries computed under the old model; the flush
+remains because scoped markers that old-model replicas computed from their graph
+can miss entries cached under another model, such as those a model cached before
+a rollback returns to it.
 
-**Replicas on a different model stop writing to the cache.** The flushes above
-run at startup, so on their own they cannot clear what an old-model replica
-writes back afterwards: the cache key does not carry the model, and a replica
-that is still answering checks during the rollout would write answers computed
-under the old model where new-model replicas read them as fresh. Each replica in
-`scoped` mode therefore re-reads `inv.model` every 2 seconds. While the marker
+**Replicas on a different model stop writing to the cache.** The cache key
+carries the model, so answers an old-model replica writes back during the
+rollout are never read by new-model replicas; this fence predates model-scoped
+keys and is kept as a second guard. Each replica in
+`scoped` mode re-reads `inv.model` every 2 seconds. While the marker
 holds a different model ID, or cannot be read, it skips cache write-backs and
 seeding (counted in `cache_write_backs_fenced`), re-checking just before each
 write. It keeps serving access checks, from the cache where an entry is fresh and
@@ -462,27 +463,23 @@ from OpenFGA otherwise.
   model are gone and nothing renews their marker), that replica announces its own
   model again: it flushes, creates the marker and lifts the fence. If a newer
   model announced in the meantime, it stays fenced.
-- **What clears the gap.** Whatever an outdated replica wrote before its next
-  poll is cleared by the follow-up flush, 15 seconds after the announcement. It
-  is retried up to 3 times and logs an error if it gives up.
-- **The residual window.** For up to about 15 seconds after an announcement, a
-  new-model replica can serve an answer that an old-model replica cached just
-  before it noticed. The delay is chosen to outlast the slowest path: the old
-  replica notices within one 2-second poll plus two marker reads (the poll in
-  flight when the marker lands, then the next, 2 seconds each when the KV is
-  slow), and a cache write it had already started can take up to 5 seconds, 11
-  seconds in all. The announcement flushes before it writes the marker so that
-  the marker only ever means the flush completed. That leaves the old replicas
-  unfenced for the gap between those two back-to-back writes, which is far
-  shorter than the poll lag, so ordering them the other way would not shrink the
-  window.
+- **What clears the gap.** Scoped markers an outdated replica wrote before its
+  next poll, computed from its outdated graph, are covered by the follow-up
+  flush, 15 seconds after the announcement. It is retried up to 3 times and logs
+  an error if it gives up.
+- **Answers across models.** Cache keys carry the model ID, so a new-model
+  replica never reads an answer an old-model replica cached, including one
+  written in the seconds before it noticed the announcement.
 
 No manual `inv` write is needed after a model change once every replica runs this
 version, with two exceptions. A replica running an older version does not fence,
 so the first rollout that introduces this version still needs one `inv` write
 after it has drained. And the follow-up flush runs in the announcing replica, so
 if that replica exits within 15 seconds of announcing, or the follow-up gives up,
-write `inv` once the rollout has drained.
+write `inv` once the rollout has drained. Model-scoped keys do not remove that
+need: an old replica can still write a scoped marker, computed from its outdated
+graph, just before it notices the announcement, and that marker can miss entries
+the new model's replicas cached.
 
 ### OpenFGA's own check cache
 

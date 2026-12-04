@@ -220,9 +220,11 @@ func (s FgaService) invalidationPlan(
 }
 
 // withModelGuard returns a copy of the service whose scoped writes check the
-// announced authorization model against modelID.
+// announced authorization model against modelID, and whose cache entries are
+// keyed by it.
 func (s FgaService) withModelGuard(modelID string) FgaService {
 	s.invalidation.modelID = modelID
+	s.cache.modelID = modelID
 	return s
 }
 
@@ -619,7 +621,7 @@ func (s FgaService) SyncObjectTuples(
 			// control-line limit. Access checks reject such lines, so the entry
 			// could never be read anyway.
 			if len(relationKey) <= maxRelationKeyBytes {
-				cacheKeysByTuple[relationKey] = "rel." + cacheKeyEncoder.EncodeToString([]byte(relationKey))
+				cacheKeysByTuple[relationKey] = cacheKey(s.cache.modelID, relationKey)
 			}
 		}
 	}
@@ -648,6 +650,10 @@ func (s FgaService) SyncObjectTuples(
 	}
 	s.cache.seedPositiveEntries(ctx, cacheKeys)
 	return writes, deletes, nil
+}
+
+func (s FgaService) readsCacheEntries() bool {
+	return s.useCache && s.cache.usesEntries()
 }
 
 // CheckRelationships uses OpenFGA to determine multiple relationships in
@@ -679,8 +685,9 @@ func (s FgaService) CheckRelationships(ctx context.Context, tuples []ClientCheck
 	// against, so answers are not written back.
 	writeBack := CacheLayer{}
 	var cutoffs invalidationCutoffs
-	if !s.useCache {
-		// Cache disabled; all tuples go straight to OpenFGA.
+	if !s.readsCacheEntries() {
+		// Cache disabled, or it reads no entries without a well-formed model
+		// ID; all tuples go straight to OpenFGA.
 		tuplesToCheck = append(tuplesToCheck, tupleItems...)
 	} else {
 		writeBack = s.cache

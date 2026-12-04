@@ -932,17 +932,19 @@ func newE2E(t *testing.T, mode invalidationMode, graph *modelGraph) *e2eEnv {
 	kv := newFlakyKV()
 	kv.SetClock(clock.Now)
 	fga := &recordingFga{}
-	return &e2eEnv{
-		t: t, kv: kv, fga: fga, clock: clock,
-		svc: newFgaService(fga, kv, true).withInvalidation(mode, graph),
-	}
+	svc := newFgaService(fga, kv, true).withInvalidation(mode, graph)
+	// Only the cache gets a model: withModelGuard would also make scoped writes
+	// read inv.model, which tests that count or fail KV reads do not expect.
+	svc.cache.modelID = testModelA
+	return &e2eEnv{t: t, kv: kv, fga: fga, clock: clock, svc: svc}
 }
 
-// seed stores a fresh "true" cache entry for each relation key.
+// seed stores a fresh "true" cache entry for each relation key, under the
+// model of the current service.
 func (e *e2eEnv) seed(relationKeys ...string) {
 	e.t.Helper()
 	for _, key := range relationKeys {
-		_, err := e.kv.Put(context.Background(), "rel."+b32(key), []byte("true"))
+		_, err := e.kv.Put(context.Background(), cacheKey(e.svc.cache.modelID, key), []byte("true"))
 		require.NoError(e.t, err)
 	}
 }
@@ -1618,7 +1620,7 @@ func TestAnnounceModel(t *testing.T) {
 
 	t.Run("flushes, then writes the marker", func(t *testing.T) {
 		kv := &keyRecordingKV{}
-		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, "m-2")
+		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, testModelB)
 		require.NoError(t, err)
 		assert.True(t, flushed)
 		assert.Equal(t, []string{globalInvalidationKey, modelMarkerKey}, kv.puts,
@@ -1627,38 +1629,38 @@ func TestAnnounceModel(t *testing.T) {
 
 	t.Run("an older marker is replaced and the cache flushed", func(t *testing.T) {
 		kv := newFlakyKV()
-		marker(t, kv, "m-1")
-		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, "m-2")
+		marker(t, kv, testModelA)
+		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, testModelB)
 		require.NoError(t, err)
 		assert.True(t, flushed)
-		assert.Equal(t, "m-2", markerValue(t, kv))
+		assert.Equal(t, testModelB, markerValue(t, kv))
 		assert.True(t, kv.written(globalInvalidationKey))
 	})
 
 	t.Run("the same model only refreshes the marker", func(t *testing.T) {
 		kv := newFlakyKV()
-		marker(t, kv, "m-2")
-		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, "m-2")
+		marker(t, kv, testModelB)
+		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, testModelB)
 		require.NoError(t, err)
 		assert.False(t, flushed, "a pod restart must not flush the whole cache")
 		assert.False(t, kv.written(globalInvalidationKey))
-		assert.Equal(t, "m-2", markerValue(t, kv))
+		assert.Equal(t, testModelB, markerValue(t, kv))
 	})
 
 	t.Run("a newer marker is left alone", func(t *testing.T) {
 		kv := newFlakyKV()
-		marker(t, kv, "m-2")
-		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, "m-1")
+		marker(t, kv, testModelB)
+		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, testModelA)
 		require.ErrorIs(t, err, errOutdatedModel)
 		assert.False(t, flushed)
-		assert.Equal(t, "m-2", markerValue(t, kv), "an outdated replica must not take the marker back")
+		assert.Equal(t, testModelB, markerValue(t, kv), "an outdated replica must not take the marker back")
 		assert.False(t, kv.written(globalInvalidationKey))
 	})
 
 	t.Run("an unreadable marker is an error and writes nothing", func(t *testing.T) {
 		kv := newFlakyKV()
 		kv.failGet = func(string) error { return errors.New("kv down") }
-		_, err := CacheLayer{bucket: kv}.announceModel(ctx, "m-2")
+		_, err := CacheLayer{bucket: kv}.announceModel(ctx, testModelB)
 		require.ErrorContains(t, err, "reading model marker")
 		assert.False(t, kv.written(modelMarkerKey))
 		assert.False(t, kv.written(globalInvalidationKey))
@@ -1672,7 +1674,7 @@ func TestAnnounceModel(t *testing.T) {
 			}
 			return nil
 		}
-		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, "m-2")
+		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, testModelB)
 		require.ErrorContains(t, err, "writing model marker")
 		assert.True(t, flushed)
 		assert.True(t, kv.written(globalInvalidationKey), "the flush still runs")
@@ -1696,7 +1698,7 @@ func TestAnnounceModel(t *testing.T) {
 	t.Run("a newer announcement landing after a missing-marker read is not overwritten", func(t *testing.T) {
 		kv := newFlakyKV()
 		racing(kv, "m-3")
-		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, "m-2")
+		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, testModelB)
 		require.ErrorIs(t, err, errOutdatedModel)
 		assert.False(t, flushed)
 		assert.Equal(t, "m-3", markerValue(t, kv), "the flush made before losing the race is harmless")
@@ -1704,18 +1706,18 @@ func TestAnnounceModel(t *testing.T) {
 
 	t.Run("a newer announcement landing after an older-marker read is not overwritten", func(t *testing.T) {
 		kv := newFlakyKV()
-		marker(t, kv, "m-1")
+		marker(t, kv, testModelA)
 		racing(kv, "m-3")
-		_, err := CacheLayer{bucket: kv}.announceModel(ctx, "m-2")
+		_, err := CacheLayer{bucket: kv}.announceModel(ctx, testModelB)
 		require.ErrorIs(t, err, errOutdatedModel)
 		assert.Equal(t, "m-3", markerValue(t, kv))
 	})
 
 	t.Run("a newer announcement landing after a same-model read is not overwritten by the refresh", func(t *testing.T) {
 		kv := newFlakyKV()
-		marker(t, kv, "m-2")
+		marker(t, kv, testModelB)
 		racing(kv, "m-3")
-		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, "m-2")
+		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, testModelB)
 		require.ErrorIs(t, err, errOutdatedModel)
 		assert.False(t, flushed)
 		assert.Equal(t, "m-3", markerValue(t, kv))
@@ -1723,11 +1725,11 @@ func TestAnnounceModel(t *testing.T) {
 
 	t.Run("an older announcement landing first is replaced after re-reading", func(t *testing.T) {
 		kv := newFlakyKV()
-		racing(kv, "m-1")
-		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, "m-2")
+		racing(kv, testModelA)
+		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, testModelB)
 		require.NoError(t, err)
 		assert.True(t, flushed)
-		assert.Equal(t, "m-2", markerValue(t, kv))
+		assert.Equal(t, testModelB, markerValue(t, kv))
 		assert.True(t, kv.written(globalInvalidationKey))
 	})
 
@@ -1735,10 +1737,10 @@ func TestAnnounceModel(t *testing.T) {
 		kv := newFlakyKV()
 		writes := make([]string, modelMarkerWriteAttempts)
 		for i := range writes {
-			writes[i] = "m-1"
+			writes[i] = testModelA
 		}
 		racing(kv, writes...)
-		_, err := CacheLayer{bucket: kv}.announceModel(ctx, "m-2")
+		_, err := CacheLayer{bucket: kv}.announceModel(ctx, testModelB)
 		require.ErrorContains(t, err, "kept changing")
 	})
 
@@ -1750,7 +1752,7 @@ func TestAnnounceModel(t *testing.T) {
 			}
 			return nil
 		}
-		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, "m-2")
+		flushed, err := CacheLayer{bucket: kv}.announceModel(ctx, testModelB)
 		require.ErrorContains(t, err, "flushing the cache")
 		assert.False(t, flushed)
 		assert.False(t, kv.written(modelMarkerKey), "a marker without its flush would let later replicas skip it")
@@ -1760,7 +1762,7 @@ func TestAnnounceModel(t *testing.T) {
 		cache := CacheLayer{recovery: &bucketRecovery{bind: func(context.Context) (INatsKeyValue, error) {
 			return nil, jetstream.ErrBucketNotFound
 		}}}
-		flushed, err := cache.announceModel(ctx, "m-2")
+		flushed, err := cache.announceModel(ctx, testModelB)
 		require.NoError(t, err)
 		assert.False(t, flushed)
 	})
@@ -1789,14 +1791,14 @@ func TestFgaServiceModelGuard(t *testing.T) {
 	ctx := context.Background()
 	graph := platformGraph(t)
 	newSvc := func(kv INatsKeyValue, mode invalidationMode, g *modelGraph) FgaService {
-		return newFgaService(&recordingFga{}, kv, true).withInvalidation(mode, g).withModelGuard("m-1")
+		return newFgaService(&recordingFga{}, kv, true).withInvalidation(mode, g).withModelGuard(testModelA)
 	}
 
 	t.Run("scoped plans carry the model ID and global plans do not", func(t *testing.T) {
 		svc := newSvc(newFlakyKV(), invalidationScoped, graph)
 		scoped := svc.invalidationPlan([]ClientTupleKey{{User: "user:a", Relation: "participant", Object: "meeting:m1"}}, nil)
 		require.False(t, scoped.global)
-		assert.Equal(t, "m-1", scoped.modelID)
+		assert.Equal(t, testModelA, scoped.modelID)
 
 		conditioned := svc.invalidationPlan([]ClientTupleKey{{
 			User: "user:a", Relation: "participant", Object: "meeting:m1",
@@ -1846,7 +1848,7 @@ func TestAnnounceModelRetries(t *testing.T) {
 			}
 			return nil
 		}
-		svc := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard("m-2")
+		svc := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard(testModelB)
 		require.NoError(t, svc.announceModel(ctx))
 		assert.Equal(t, int64(3), failures.Load())
 		assert.True(t, kv.written(modelMarkerKey))
@@ -1866,7 +1868,7 @@ func TestAnnounceModelRetries(t *testing.T) {
 			}
 			return nil
 		}
-		svc := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard("m-2")
+		svc := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard(testModelB)
 		require.NoError(t, svc.announceModel(ctx))
 		assert.True(t, kv.written(globalInvalidationKey), "the flush that failed is retried, not skipped")
 		assert.Equal(t, int64(1), markerWrites.Load(), "the marker is only written once the flush has succeeded")
@@ -1883,7 +1885,7 @@ func TestAnnounceModelRetries(t *testing.T) {
 			}
 			return nil
 		}
-		svc := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard("m-2")
+		svc := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard(testModelB)
 		require.Error(t, svc.announceModel(ctx))
 		assert.Equal(t, int64(modelAnnounceAttempts), attempts.Load())
 	})
@@ -1892,7 +1894,7 @@ func TestAnnounceModelRetries(t *testing.T) {
 		kv := newFlakyKV()
 		_, err := kv.Put(ctx, modelMarkerKey, []byte("m-9"))
 		require.NoError(t, err)
-		svc := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard("m-2")
+		svc := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard(testModelB)
 		require.ErrorIs(t, svc.announceModel(ctx), errOutdatedModel)
 		assert.Equal(t, int64(1), kv.gets.Load())
 	})
@@ -1910,7 +1912,7 @@ func TestAnnounceModelOrDegrade(t *testing.T) {
 	tuple := []ClientTupleKey{{User: "user:a", Relation: "participant", Object: "meeting:m1"}}
 
 	t.Run("a successful announcement changes nothing", func(t *testing.T) {
-		svc := newFgaService(&recordingFga{}, newFlakyKV(), true).withInvalidation(invalidationScoped, graph).withModelGuard("m-2")
+		svc := newFgaService(&recordingFga{}, newFlakyKV(), true).withInvalidation(invalidationScoped, graph).withModelGuard(testModelB)
 		got := svc.announceModelOrDegrade(ctx)
 		assert.True(t, got.useCache)
 		assert.NotNil(t, got.cache.bucket)
@@ -1921,7 +1923,7 @@ func TestAnnounceModelOrDegrade(t *testing.T) {
 		kv := newFlakyKV()
 		_, err := kv.Put(ctx, modelMarkerKey, []byte("m-9"))
 		require.NoError(t, err)
-		svc := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard("m-2")
+		svc := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard(testModelB)
 		got := svc.announceModelOrDegrade(ctx)
 		assert.True(t, got.useCache)
 		assert.NotNil(t, got.cache.bucket)
@@ -1937,7 +1939,7 @@ func TestAnnounceModelOrDegrade(t *testing.T) {
 			return nil
 		}
 		fga := &recordingFga{}
-		svc := newFgaService(fga, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard("m-2")
+		svc := newFgaService(fga, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard(testModelB)
 		got := svc.announceModelOrDegrade(ctx)
 
 		assert.False(t, got.useCache)
@@ -1953,7 +1955,7 @@ func TestAnnounceModelOrDegrade(t *testing.T) {
 		assert.Contains(t, string(out), "meeting:m1#viewer@user:a")
 		assert.Equal(t, []string{"meeting:m1#viewer@user:a"}, fga.takeChecked())
 		assert.Zero(t, kv.gets.Load())
-		assert.False(t, kv.written("rel."+b32("meeting:m1#viewer@user:a")), "no write-back")
+		assert.False(t, kv.written(cacheKey(testModelB, "meeting:m1#viewer@user:a")), "no write-back")
 
 		// Writes still invalidate the bucket other replicas read.
 		kv.failPut = nil
@@ -1982,13 +1984,13 @@ func TestFailedFlushIsNotHiddenFromLaterReplicas(t *testing.T) {
 		}
 		return nil
 	}
-	first := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard("m-2").
+	first := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard(testModelB).
 		announceModelOrDegrade(ctx)
 	assert.False(t, first.useCache, "the first replica could not announce and stops using the shared cache")
 	assert.False(t, kv.written(modelMarkerKey), "no marker without a completed flush")
 
 	flushing.Store(true) // the bucket recovers
-	second := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard("m-2").
+	second := newFgaService(&recordingFga{}, kv, true).withInvalidation(invalidationScoped, graph).withModelGuard(testModelB).
 		announceModelOrDegrade(ctx)
 	assert.True(t, kv.written(globalInvalidationKey), "the later replica does the flush")
 	assert.True(t, kv.written(modelMarkerKey))
@@ -2006,13 +2008,13 @@ func TestModelRolloutDoesNotLeaveStaleGrants(t *testing.T) {
 	graph := platformGraph(t)
 
 	e := newE2E(t, invalidationScoped, graph)
-	oldSvc := e.svc.withModelGuard("m-1")
-	newSvc := newFgaService(e.fga, e.kv, true).withInvalidation(invalidationScoped, graph).withModelGuard("m-2")
+	oldSvc := e.svc.withModelGuard(testModelA)
+	newSvc := newFgaService(e.fga, e.kv, true).withInvalidation(invalidationScoped, graph).withModelGuard(testModelB)
 	require.NoError(t, oldSvc.announceModel(ctx))
 
 	staleAfterRevoke := func(svc FgaService) []string {
-		e.seed(seededUniverse...)
 		e.svc = svc
+		e.seed(seededUniverse...)
 		require.NoError(t, e.svc.DeleteTuple(ctx, "user:a", "participant", "meeting:m1"))
 		e.fga.takeChecked()
 		return e.check(seededUniverse...)
@@ -2049,48 +2051,48 @@ func TestModelFenceRefresh(t *testing.T) {
 		kv := newFlakyKV()
 		f := &modelFence{}
 
-		f.refresh(ctx, kv, "m-1")
+		f.refresh(ctx, kv, testModelA)
 		assert.False(t, f.isBlocked(), "no marker: nobody has announced")
 
-		put(t, kv, "m-1")
-		f.refresh(ctx, kv, "m-1")
+		put(t, kv, testModelA)
+		f.refresh(ctx, kv, testModelA)
 		assert.False(t, f.isBlocked(), "the announced model is this replica's")
 
-		put(t, kv, "m-2")
-		f.refresh(ctx, kv, "m-1")
+		put(t, kv, testModelB)
+		f.refresh(ctx, kv, testModelA)
 		assert.True(t, f.isBlocked(), "a newer model was announced")
 
-		put(t, kv, "m-1")
-		f.refresh(ctx, kv, "m-1")
+		put(t, kv, testModelA)
+		f.refresh(ctx, kv, testModelA)
 		assert.False(t, f.isBlocked(), "the fence lifts when the announced model matches again")
 	})
 
 	t.Run("an unreadable marker blocks until it can be read", func(t *testing.T) {
 		kv := newFlakyKV()
-		put(t, kv, "m-1")
+		put(t, kv, testModelA)
 		kv.failGet = func(string) error { return errors.New("kv down") }
 		f := &modelFence{}
-		f.refresh(ctx, kv, "m-1")
+		f.refresh(ctx, kv, testModelA)
 		assert.True(t, f.isBlocked())
 
 		kv.failGet = nil
-		f.refresh(ctx, kv, "m-1")
+		f.refresh(ctx, kv, testModelA)
 		assert.False(t, f.isBlocked())
 	})
 
 	t.Run("watch picks up a later announcement and stops with its context", func(t *testing.T) {
 		kv := newFlakyKV()
-		put(t, kv, "m-1")
+		put(t, kv, testModelA)
 		f := &modelFence{}
 		watchCtx, cancel := context.WithCancel(ctx)
-		go f.watch(watchCtx, kv, "m-1", time.Millisecond, time.Hour)
+		go f.watch(watchCtx, kv, testModelA, time.Millisecond, time.Hour)
 
-		put(t, kv, "m-2")
+		put(t, kv, testModelB)
 		assert.Eventually(t, f.isBlocked, time.Second, time.Millisecond)
 
 		cancel()
 		time.Sleep(20 * time.Millisecond) // let an in-flight tick finish
-		put(t, kv, "m-1")
+		put(t, kv, testModelA)
 		time.Sleep(20 * time.Millisecond)
 		assert.True(t, f.isBlocked(), "a stopped watcher no longer updates the fence")
 	})
@@ -2110,20 +2112,18 @@ func TestModelFenceKeepsOutdatedReplicaFromRepopulatingCache(t *testing.T) {
 
 	cached := "meeting:m1#viewer@user:a"
 	uncached := "meeting:m2#viewer@user:a"
-	rel := func(key string) string { return "rel." + b32(key) }
-
 	e := newE2E(t, invalidationScoped, graph)
-	oldSvc := newFgaService(e.fga, e.kv, true).withInvalidation(invalidationScoped, graph).withModelGuard("m-1")
+	oldSvc := newFgaService(e.fga, e.kv, true).withInvalidation(invalidationScoped, graph).withModelGuard(testModelA)
 	oldSvc = oldSvc.announceModelOrDegrade(ctx)
 	require.False(t, oldSvc.cache.fence.isBlocked(), "the announcing replica may write")
 
 	e.svc = oldSvc
 	e.seed(cached)
 	assert.Equal(t, []string{uncached}, e.check(cached, uncached), "before the new model, a miss is written back")
-	assert.True(t, e.kv.written(rel(uncached)))
+	assert.True(t, e.kv.written(cacheKey(testModelA, uncached)))
 
 	// A new model is announced; the old replica notices within a poll.
-	newSvc := newFgaService(e.fga, e.kv, true).withInvalidation(invalidationScoped, graph).withModelGuard("m-2")
+	newSvc := newFgaService(e.fga, e.kv, true).withInvalidation(invalidationScoped, graph).withModelGuard(testModelB)
 	newSvc = newSvc.announceModelOrDegrade(ctx)
 	require.False(t, newSvc.cache.fence.isBlocked())
 	require.Eventually(t, oldSvc.cache.fence.isBlocked, time.Second, time.Millisecond)
@@ -2131,20 +2131,20 @@ func TestModelFenceKeepsOutdatedReplicaFromRepopulatingCache(t *testing.T) {
 	// The new model's flush made every older entry stale. Leave the old replica
 	// one fresh entry to hit, and drop the stale write-back so a new one would
 	// be visible.
-	e.kv.MockKeyValue.PutAt(rel(cached), []byte("true"), invalidationTestBase.Add(time.Hour))
+	e.kv.MockKeyValue.PutAt(cacheKey(testModelA, cached), []byte("true"), invalidationTestBase.Add(time.Hour))
 	e.kv.MockKeyValue.mu.Lock() // the fence watcher is reading the same store
-	delete(e.kv.MockKeyValue.data, rel(uncached))
+	delete(e.kv.MockKeyValue.data, cacheKey(testModelA, uncached))
 	e.kv.MockKeyValue.mu.Unlock()
 
 	e.svc = oldSvc
 	got := e.check(cached, uncached)
 	assert.Equal(t, []string{uncached}, got, "the outdated replica still answers misses from OpenFGA, and hits from the cache")
-	assert.False(t, e.kv.written(rel(uncached)), "but writes nothing back")
+	assert.False(t, e.kv.written(cacheKey(testModelA, uncached)), "but writes nothing back")
 
 	// The new-model replica is unaffected.
 	e.svc = newSvc
 	e.check(uncached)
-	assert.True(t, e.kv.written(rel(uncached)))
+	assert.True(t, e.kv.written(cacheKey(testModelB, uncached)))
 }
 
 // TestAnnounceModelOrDegradeFencesOutdatedReplica covers a replica that starts
@@ -2156,7 +2156,7 @@ func TestAnnounceModelOrDegradeFencesOutdatedReplica(t *testing.T) {
 	_, err := kv.Put(ctx, modelMarkerKey, []byte("m-9"))
 	require.NoError(t, err)
 	svc := newFgaService(&recordingFga{}, kv, true).
-		withInvalidation(invalidationScoped, platformGraph(t)).withModelGuard("m-2")
+		withInvalidation(invalidationScoped, platformGraph(t)).withModelGuard(testModelB)
 
 	got := svc.announceModelOrDegrade(ctx)
 
@@ -2176,23 +2176,23 @@ func TestModelFenceStaysClosedWhenMarkerExpires(t *testing.T) {
 	ctx := context.Background()
 	kv := newFlakyKV()
 	f := &modelFence{}
-	_, err := kv.Put(ctx, modelMarkerKey, []byte("m-2"))
+	_, err := kv.Put(ctx, modelMarkerKey, []byte(testModelB))
 	require.NoError(t, err)
 
-	f.refresh(ctx, kv, "m-1")
+	f.refresh(ctx, kv, testModelA)
 	require.True(t, f.isBlocked(), "a different model is announced")
 
 	kv.expire(modelMarkerKey)
-	f.refresh(ctx, kv, "m-1")
+	f.refresh(ctx, kv, testModelA)
 	assert.True(t, f.isBlocked(), "an expired marker must not reopen a replica that saw another model")
 
-	_, err = kv.Put(ctx, modelMarkerKey, []byte("m-1"))
+	_, err = kv.Put(ctx, modelMarkerKey, []byte(testModelA))
 	require.NoError(t, err)
-	f.refresh(ctx, kv, "m-1")
+	f.refresh(ctx, kv, testModelA)
 	assert.False(t, f.isBlocked(), "only this replica's own model lifts the fence")
 
 	kv.expire(modelMarkerKey)
-	f.refresh(ctx, kv, "m-1")
+	f.refresh(ctx, kv, testModelA)
 	assert.False(t, f.isBlocked(), "having matched, a later missing marker is not a different model")
 }
 
@@ -2207,54 +2207,54 @@ func TestKeepModelMarkerAlive(t *testing.T) {
 
 	t.Run("renews the replica's own marker", func(t *testing.T) {
 		kv := newFlakyKV()
-		_, err := kv.Put(ctx, modelMarkerKey, []byte("m-1"))
+		_, err := kv.Put(ctx, modelMarkerKey, []byte(testModelA))
 		require.NoError(t, err)
 		before := revision(t, kv)
-		keepModelMarkerAlive(ctx, kv, "m-1")
+		keepModelMarkerAlive(ctx, kv, testModelA)
 		assert.Greater(t, revision(t, kv), before)
 	})
 
 	t.Run("leaves another model's marker alone", func(t *testing.T) {
 		kv := newFlakyKV()
-		_, err := kv.Put(ctx, modelMarkerKey, []byte("m-2"))
+		_, err := kv.Put(ctx, modelMarkerKey, []byte(testModelB))
 		require.NoError(t, err)
 		before := revision(t, kv)
-		keepModelMarkerAlive(ctx, kv, "m-1")
+		keepModelMarkerAlive(ctx, kv, testModelA)
 		assert.Equal(t, before, revision(t, kv))
 	})
 
 	t.Run("does not recreate a missing marker", func(t *testing.T) {
 		kv := newFlakyKV()
-		keepModelMarkerAlive(ctx, kv, "m-1")
+		keepModelMarkerAlive(ctx, kv, testModelA)
 		assert.False(t, kv.written(modelMarkerKey))
 	})
 
 	t.Run("a lost race is not an error", func(t *testing.T) {
 		kv := newFlakyKV()
-		_, err := kv.Put(ctx, modelMarkerKey, []byte("m-1"))
+		_, err := kv.Put(ctx, modelMarkerKey, []byte(testModelA))
 		require.NoError(t, err)
 		kv.afterGet = func(key string) {
 			if key == modelMarkerKey {
-				_, putErr := kv.MockKeyValue.Put(ctx, modelMarkerKey, []byte("m-2"))
+				_, putErr := kv.MockKeyValue.Put(ctx, modelMarkerKey, []byte(testModelB))
 				require.NoError(t, putErr)
 			}
 		}
-		keepModelMarkerAlive(ctx, kv, "m-1")
+		keepModelMarkerAlive(ctx, kv, testModelA)
 		entry, err := kv.MockKeyValue.Get(ctx, modelMarkerKey)
 		require.NoError(t, err)
-		assert.Equal(t, "m-2", string(entry.Value()), "the newer announcement is not overwritten")
+		assert.Equal(t, testModelB, string(entry.Value()), "the newer announcement is not overwritten")
 	})
 
 	t.Run("watch renews it on an interval", func(t *testing.T) {
 		kv := newFlakyKV()
-		_, err := kv.Put(ctx, modelMarkerKey, []byte("m-1"))
+		_, err := kv.Put(ctx, modelMarkerKey, []byte(testModelA))
 		require.NoError(t, err)
 		before := revision(t, kv)
 		watchCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			(&modelFence{}).watch(watchCtx, kv, "m-1", time.Millisecond, 5*time.Millisecond)
+			(&modelFence{}).watch(watchCtx, kv, testModelA, time.Millisecond, 5*time.Millisecond)
 		}()
 		defer func() {
 			cancel()
@@ -2316,10 +2316,10 @@ func TestModelFenceAnnouncesAgainWhenMarkerExpiresAfterRollback(t *testing.T) {
 	t.Cleanup(func() { modelFenceInterval = prevFence })
 
 	kv := newFlakyKV()
-	_, err := kv.Put(ctx, modelMarkerKey, []byte("m-2"))
+	_, err := kv.Put(ctx, modelMarkerKey, []byte(testModelB))
 	require.NoError(t, err)
 	svc := newFgaService(&recordingFga{}, kv, true).
-		withInvalidation(invalidationScoped, platformGraph(t)).withModelGuard("m-1").
+		withInvalidation(invalidationScoped, platformGraph(t)).withModelGuard(testModelA).
 		announceModelOrDegrade(ctx)
 	require.True(t, svc.cache.fence.isBlocked(), "the marker names a newer model")
 	require.False(t, kv.written(globalInvalidationKey))
@@ -2330,7 +2330,7 @@ func TestModelFenceAnnouncesAgainWhenMarkerExpiresAfterRollback(t *testing.T) {
 		"the fence lifts once the replica has announced its own model again")
 	entry, err := kv.Get(ctx, modelMarkerKey)
 	require.NoError(t, err)
-	assert.Equal(t, "m-1", string(entry.Value()))
+	assert.Equal(t, testModelA, string(entry.Value()))
 	assert.True(t, kv.written(globalInvalidationKey), "the announcement flushes the cache")
 }
 
@@ -2339,17 +2339,17 @@ func TestModelFenceAnnounceAgainOutcomes(t *testing.T) {
 	expiredAfterOther := func(t *testing.T, announceAgain func(context.Context, context.Context) error) *modelFence {
 		t.Helper()
 		kv := newFlakyKV()
-		_, err := kv.Put(ctx, modelMarkerKey, []byte("m-2"))
+		_, err := kv.Put(ctx, modelMarkerKey, []byte(testModelB))
 		require.NoError(t, err)
 		f := &modelFence{announceAgain: announceAgain}
-		f.refresh(ctx, kv, "m-1")
+		f.refresh(ctx, kv, testModelA)
 		require.True(t, f.isBlocked())
 		kv.expire(modelMarkerKey)
 		return f
 	}
 	refreshOnExpired := func(f *modelFence) {
 		kv := newFlakyKV() // no marker
-		f.refresh(ctx, kv, "m-1")
+		f.refresh(ctx, kv, testModelA)
 	}
 
 	t.Run("a newer model announcing meanwhile keeps the fence closed", func(t *testing.T) {
@@ -2387,7 +2387,7 @@ func TestModelFenceAnnounceAgainOutcomes(t *testing.T) {
 func TestModelFenceRefreshIsNotDelayedByMarkerRenewal(t *testing.T) {
 	ctx := context.Background()
 	kv := newFlakyKV()
-	_, err := kv.Put(ctx, modelMarkerKey, []byte("m-1"))
+	_, err := kv.Put(ctx, modelMarkerKey, []byte(testModelA))
 	require.NoError(t, err)
 	var renewing atomic.Bool
 	kv.hangPut = func(key string) bool { return key == modelMarkerKey } // the renewal's Update blocks
@@ -2402,7 +2402,7 @@ func TestModelFenceRefreshIsNotDelayedByMarkerRenewal(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		f.watch(watchCtx, kv, "m-1", time.Millisecond, time.Millisecond)
+		f.watch(watchCtx, kv, testModelA, time.Millisecond, time.Millisecond)
 	}()
 	defer func() {
 		cancel()
@@ -2411,7 +2411,7 @@ func TestModelFenceRefreshIsNotDelayedByMarkerRenewal(t *testing.T) {
 	require.Eventually(t, renewing.Load, time.Second, time.Millisecond)
 	time.Sleep(20 * time.Millisecond) // the renewal is now blocked in its Update
 
-	_, err = kv.MockKeyValue.Put(ctx, modelMarkerKey, []byte("m-2"))
+	_, err = kv.MockKeyValue.Put(ctx, modelMarkerKey, []byte(testModelB))
 	require.NoError(t, err)
 	assert.Eventually(t, f.isBlocked, 500*time.Millisecond, time.Millisecond,
 		"the fence closes while a renewal is still hanging")
