@@ -846,9 +846,12 @@ func (c *fakeClock) Now() time.Time {
 type recordingFga struct {
 	mu         sync.Mutex
 	checked    []string
+	higher     []string
 	writes     []ClientWriteRequest
 	readTuples []openfga.Tuple
 	writeErr   error
+	// checkErr, when set, makes BatchCheck fail without recording any check.
+	checkErr error
 }
 
 func (r *recordingFga) Read(context.Context, ClientReadRequest, ClientReadOptions) (*ClientReadResponse, error) {
@@ -867,12 +870,36 @@ func (r *recordingFga) Write(_ context.Context, req ClientWriteRequest, _ Client
 func (r *recordingFga) BatchCheck(_ context.Context, req ClientBatchCheckRequest) (*openfga.BatchCheckResponse, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.checkErr != nil {
+		return nil, r.checkErr
+	}
 	result := make(map[string]openfga.BatchCheckSingleResult, len(req.Checks))
 	for _, check := range req.Checks {
 		r.checked = append(r.checked, check.Object+"#"+check.Relation+"@"+check.User)
 		result[check.CorrelationId] = openfga.BatchCheckSingleResult{Allowed: openfga.PtrBool(true)}
 	}
 	return &openfga.BatchCheckResponse{Result: &result}, nil
+}
+
+// BatchCheckHigherConsistency allows every check like BatchCheck, but records
+// the checks separately so a test can tell which ones skipped OpenFGA's cache.
+func (r *recordingFga) BatchCheckHigherConsistency(_ context.Context, req ClientBatchCheckRequest) (*openfga.BatchCheckResponse, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	result := make(map[string]openfga.BatchCheckSingleResult, len(req.Checks))
+	for _, check := range req.Checks {
+		r.higher = append(r.higher, check.Object+"#"+check.Relation+"@"+check.User)
+		result[check.CorrelationId] = openfga.BatchCheckSingleResult{Allowed: openfga.PtrBool(true)}
+	}
+	return &openfga.BatchCheckResponse{Result: &result}, nil
+}
+
+func (r *recordingFga) takeHigher() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := sortedStrings(r.higher)
+	r.higher = nil
+	return out
 }
 
 func (r *recordingFga) ListObjects(context.Context, ClientListObjectsRequest, ClientListObjectsOptions) (*ClientListObjectsResponse, error) {

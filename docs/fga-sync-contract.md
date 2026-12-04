@@ -481,9 +481,35 @@ need: an old replica can still write a scoped marker, computed from its outdated
 graph, just before it notices the announcement, and that marker can miss entries
 the new model's replicas cached.
 
+### OpenFGA's own check cache
+
+OpenFGA can keep its own check-query cache (`checkQueryCache` in the platform
+chart, 10s TTL). A tuple write does not invalidate it, so for up to that TTL a
+check can still return the answer from before the write. fga-sync would then
+store that answer as current, and it would be served until the entry expires or
+a later marker makes it stale.
+
+To close that gap without giving up OpenFGA's cache in general, a check that has
+to go to OpenFGA is sent with `HIGHER_CONSISTENCY`, which skips OpenFGA's check
+cache, when the invalidation marker that applies to it is younger than
+`OPENFGA_CHECK_CACHE_WINDOW` (default `15s`: the 10s TTL plus margin for clock
+skew and slow requests). Every other check, including every check that misses
+the cache once the marker is older than the window, uses OpenFGA's cache as
+before. Cache hits are never affected. Set the variable to `0` to turn this off,
+and raise it if OpenFGA's check cache TTL is raised. An unreadable marker counts
+as recent.
+
 ### Debugging cache behavior
 
+- A stale hit is the cache correctly rejecting an entry older than a marker. It is
+  not a wrong value being served. A wrong value cached as fresh (for example an
+  answer taken from OpenFGA's own check cache just before a write) does not show
+  in `cache_stale_hits`; look for an OpenFGA check log line with
+  `datastore_query_count: 0` right after the write, and see
+  "OpenFGA's own check cache" above.
 - Counters at `/debug/vars`: `cache_hits`, `cache_misses`, `cache_stale_hits`,
+  `cache_higher_consistency` (checks that skipped OpenFGA's check cache; divide
+  by `cache_misses` + `cache_stale_hits` for the share),
   `cache_invalidations_global`, `cache_invalidations_scoped`,
   `cache_write_backs_fenced`. A high global count in
   `scoped` mode means writes are not being scoped; check the logs for

@@ -143,6 +143,7 @@
         "traceparent",
         "tracestate",
         "INTERNALERRORCODE",
+        "CONSISTENCYPREFERENCE",
         "noctx",
         "natsgo",
         "tracetest",

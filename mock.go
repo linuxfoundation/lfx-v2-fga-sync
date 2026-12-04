@@ -54,6 +54,16 @@ func (m *MockFgaClient) BatchCheck(
 	return args.Get(0).(*openfga.BatchCheckResponse), args.Error(1)
 }
 
+// BatchCheckHigherConsistency implements the IFgaClient interface
+func (m *MockFgaClient) BatchCheckHigherConsistency(
+	ctx context.Context,
+	request ClientBatchCheckRequest,
+) (*openfga.BatchCheckResponse, error) {
+	args := m.Called(ctx, request)
+	//nolint:errcheck // the error is passed through to the caller
+	return args.Get(0).(*openfga.BatchCheckResponse), args.Error(1)
+}
+
 // ListObjects implements the IFgaClient interface
 func (m *MockFgaClient) ListObjects(
 	ctx context.Context,

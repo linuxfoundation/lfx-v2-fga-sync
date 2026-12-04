@@ -64,6 +64,10 @@ var (
 	cacheHits      *expvar.Int
 	cacheStaleHits *expvar.Int
 	cacheMisses    *expvar.Int
+	// cacheHigherConsistency counts checks sent to OpenFGA with
+	// HIGHER_CONSISTENCY (bypassing its check cache) because a recent
+	// invalidation marker applied to them. See withCheckCacheWindow.
+	cacheHigherConsistency *expvar.Int
 	// The key format (see cacheKey; it carries the authorization model ID) and the
 	// last-invalidation marker semantics in this file are duplicated in
 	// lfx-v2-indexer-service/internal/infrastructure/fgacache/keys.go and natskv.go.
@@ -105,6 +109,7 @@ func init() {
 	cacheHits = expvar.NewInt("cache_hits")
 	cacheStaleHits = expvar.NewInt("cache_stale_hits")
 	cacheMisses = expvar.NewInt("cache_misses")
+	cacheHigherConsistency = expvar.NewInt("cache_higher_consistency")
 }
 
 // withCacheOpSlot runs fn while holding a slot in the service-wide KV budget
@@ -144,6 +149,11 @@ type cacheLookupOutcome struct {
 	hitLine    []byte
 	// staleBy names the marker that made a stale hit stale; empty otherwise.
 	staleBy markerKind
+	// recent is set by the caller when the check's invalidation marker is
+	// young enough that OpenFGA's own check cache may still hold the pre-write
+	// answer. It only matters when needsCheck is set. See
+	// FgaService.withCheckCacheWindow.
+	recent bool
 }
 
 // CacheLayer wraps the JetStream KV bucket and owns all cache operations:

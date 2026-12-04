@@ -17,6 +17,9 @@ type IFgaClient interface {
 	Read(ctx context.Context, req ClientReadRequest, options ClientReadOptions) (*ClientReadResponse, error)
 	Write(ctx context.Context, req ClientWriteRequest, options ClientWriteOptions) (*ClientWriteResponse, error)
 	BatchCheck(ctx context.Context, request ClientBatchCheckRequest) (*openfga.BatchCheckResponse, error)
+	// BatchCheckHigherConsistency is BatchCheck with OpenFGA's
+	// HIGHER_CONSISTENCY preference, which bypasses OpenFGA's own check cache.
+	BatchCheckHigherConsistency(ctx context.Context, request ClientBatchCheckRequest) (*openfga.BatchCheckResponse, error)
 	ListObjects(
 		ctx context.Context,
 		body ClientListObjectsRequest,
@@ -40,10 +43,30 @@ func (c FgaAdapter) BatchCheck(
 	ctx context.Context,
 	request ClientBatchCheckRequest,
 ) (*openfga.BatchCheckResponse, error) {
+	return c.batchCheck(ctx, request, nil)
+}
+
+// BatchCheckHigherConsistency executes a batch check request with OpenFGA's
+// HIGHER_CONSISTENCY preference, so the answer is not served from OpenFGA's
+// check-query cache. The pool and parallelism bounds are the same as
+// BatchCheck.
+func (c FgaAdapter) BatchCheckHigherConsistency(
+	ctx context.Context,
+	request ClientBatchCheckRequest,
+) (*openfga.BatchCheckResponse, error) {
+	consistency := openfga.CONSISTENCYPREFERENCE_HIGHER_CONSISTENCY
+	return c.batchCheck(ctx, request, &consistency)
+}
+
+func (c FgaAdapter) batchCheck(
+	ctx context.Context,
+	request ClientBatchCheckRequest,
+	consistency *openfga.ConsistencyPreference,
+) (*openfga.BatchCheckResponse, error) {
 	maxParallelRequests := batchCheckMaxParallelRequests
 	return c.OpenFgaClient.BatchCheck(ctx).
 		Body(request).
-		Options(BatchCheckOptions{MaxParallelRequests: &maxParallelRequests}).
+		Options(BatchCheckOptions{MaxParallelRequests: &maxParallelRequests, Consistency: consistency}).
 		Execute()
 }
 

@@ -114,6 +114,9 @@ trivy) don't run here.
   (chart default is true; binary default is false)
 - `PORT`: HTTP server port (default: `8080`)
 - `DEBUG`: Enable debug logging (default: `false`)
+- `OPENFGA_CHECK_CACHE_WINDOW`: How long after an invalidation marker a check
+  that must go to OpenFGA skips OpenFGA's own check cache
+  (`HIGHER_CONSISTENCY`) (default: `15s`; `0` disables)
 
 ## Message Formats
 

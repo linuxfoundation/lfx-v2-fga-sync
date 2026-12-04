@@ -178,6 +178,7 @@ make helm-install-local
 | `OPENFGA_AUTH_MODEL_ID` | OpenFGA authorization model ID | - | Yes |
 | `CACHE_BUCKET` | JetStream KeyValue bucket name | `fga-sync-cache` | No |
 | `USE_CACHE` | Whether to try to use cache for access checks | `false` | No |
+| `OPENFGA_CHECK_CACHE_WINDOW` | How long after an invalidation marker a check that must go to OpenFGA skips OpenFGA's own check cache (`HIGHER_CONSISTENCY`); should exceed OpenFGA's check cache TTL. `0` disables (see `docs/fga-sync-contract.md`) | `15s` | No |
 | `INVALIDATION_MODE` | Cache invalidation scoping: `global`, `read-scoped`, or `scoped` (see `docs/fga-sync-contract.md`) | `global` | No |
 | `ACCESS_CHECK_ENABLED` | Whether to subscribe to `lfx.access_check.request` and `lfx.access_check.read_tuples`; a value that does not parse as a boolean keeps them on | `true` | No |
 | `PORT` | HTTP server port | `8080` | No |
@@ -306,7 +307,7 @@ latency in the target environment.
 2. **Cache Values**: raw `true` / `false` strings; freshness comes from NATS KV entry timestamps
 3. **Cache Invalidation**: timestamp markers written after OpenFGA writes: global `inv`, or narrower per-type and per-user markers when `INVALIDATION_MODE=scoped`
 4. **Cache TTL**: Configurable via JetStream bucket settings
-5. **Fallback**: Direct OpenFGA queries on cache miss or stale hit
+5. **Fallback**: Direct OpenFGA queries on cache miss or stale hit. A check made while an applicable invalidation marker is younger than `OPENFGA_CHECK_CACHE_WINDOW` also skips OpenFGA's own check cache (`HIGHER_CONSISTENCY`), so a pre-write answer is not stored as fresh
 
 ## 🛡️ Security
 
@@ -324,6 +325,7 @@ The service exposes metrics via expvar at `/debug/vars`:
 - `cache_hits` - Number of successful cache lookups
 - `cache_stale_hits` - Number of stale cache entries detected and rechecked
 - `cache_misses` - Number of cache misses requiring OpenFGA queries
+- `cache_higher_consistency` - Number of checks sent to OpenFGA with `HIGHER_CONSISTENCY` (skipping its own check cache) because a recent invalidation marker applied
 - `sync_ack` - Access mutations successfully acknowledged
 - `sync_transient_attempts` - Access mutation attempts left for redelivery
 - `sync_terminal` - Invalid access mutations successfully terminated
