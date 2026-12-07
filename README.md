@@ -181,6 +181,7 @@ make helm-install-local
 | `OPENFGA_CHECK_CACHE_WINDOW` | How long after an invalidation marker a check that must go to OpenFGA skips OpenFGA's own check cache (`HIGHER_CONSISTENCY`); should exceed OpenFGA's check cache TTL. `0` disables (see `docs/fga-sync-contract.md`) | `15s` | No |
 | `INVALIDATION_MODE` | Cache invalidation scoping: `global`, `read-scoped`, or `scoped` (see `docs/fga-sync-contract.md`) | `global` | No |
 | `ACCESS_CHECK_ENABLED` | Whether to subscribe to `lfx.access_check.request` and `lfx.access_check.read_tuples`; a value that does not parse as a boolean keeps them on | `true` | No |
+| `ACCESS_MUTATION_ENABLED` | Whether to consume the `fga-sync-events` stream through the durable `fga-sync-access-mutation-consumer` and subscribe to its max-delivery advisory; a value that does not parse as a boolean keeps them on | `true` | No |
 | `PORT` | HTTP server port | `8080` | No |
 | `DEBUG` | Enable debug logging | `false` | No |
 
@@ -247,6 +248,13 @@ time out.
 | `lfx.fga-sync.delete_access` | Asynchronously delete publisher-managed access control for a resource |
 | `lfx.fga-sync.member_put` | Add member(s) with one or more relations |
 | `lfx.fga-sync.member_remove` | Remove member relations |
+
+The durable consumer follows `ACCESS_MUTATION_ENABLED` (Helm: `application.accessMutation.enabled`).
+[lfx-v2-indexer-service](https://github.com/linuxfoundation/lfx-v2-indexer-service) can consume the same durable
+consumer with identical settings, so while both are attached each message is applied by one replica of either service,
+one message at a time. Turn it off here only once the indexer consumes it in that environment; with neither attached,
+messages wait unapplied and the stream drops them after 24 hours. Roll back by turning it on here before turning the
+indexer's off.
 
 ## 🧪 Development
 

@@ -200,6 +200,55 @@ func accessCheckEnabled() bool {
 	return enabled
 }
 
+// accessMutationEnvVar turns off this service's access-mutation consumer and
+// its max-delivery advisory subscription once lfx-v2-indexer-service consumes
+// the fga-sync-events stream through the same durable consumer. Turning it
+// off keeps the stream and the fga-sync-cache bucket in this service's chart:
+// the indexer uses both, and they move only when fga-sync is retired
+// (lfx-self-serve-ops#2023).
+const accessMutationEnvVar = "ACCESS_MUTATION_ENABLED"
+
+// accessMutationEnabled reads ACCESS_MUTATION_ENABLED. Only a value that
+// parses as false turns the consumer off: a typo must not leave the stream with
+// no consumer, because messages are dropped unapplied after the stream's max
+// age (24h by default).
+func accessMutationEnabled() bool {
+	raw := os.Getenv(accessMutationEnvVar)
+	if raw == "" {
+		return true
+	}
+	enabled, err := strconv.ParseBool(raw)
+	if err != nil {
+		logger.With("value", raw).Warn("unrecognized " + accessMutationEnvVar + "; keeping the access mutation consumer")
+		return true
+	}
+	if !enabled {
+		logger.Info("access mutation consumer turned off by " + accessMutationEnvVar)
+	}
+	return enabled
+}
+
+// startAccessMutation starts the max-delivery advisory subscription and the
+// access-mutation consumer, or neither when enabled is false. A nil consume
+// context means the consumer was not started.
+func startAccessMutation(
+	enabled bool,
+	startAdvisory func() error,
+	startConsumer func() (accessMutationConsumeContext, error),
+) (accessMutationConsumeContext, error) {
+	if !enabled {
+		return nil, nil
+	}
+	if err := startAdvisory(); err != nil {
+		return nil, fmt.Errorf("error starting max-delivery advisory subscription: %w", err)
+	}
+	consumer, err := startConsumer()
+	if err != nil {
+		return nil, fmt.Errorf("error starting access mutation consumer: %w", err)
+	}
+	return consumer, nil
+}
+
 // bindCacheBucket binds the JetStream KV cache bucket. When the bucket does
 // not exist it logs a warning and returns a nil bucket with cache use forced
 // off, so the service keeps serving access checks straight from OpenFGA
@@ -355,13 +404,15 @@ func run(bind, port string) error {
 		return fmt.Errorf("error creating queue subscriptions: %w", err)
 	}
 
-	if err = startMaxDeliveryAdvisorySubscription(ctx, srv.natsConn, srv.jsConn); err != nil {
-		return fmt.Errorf("error starting max-delivery advisory subscription: %w", err)
-	}
-
-	srv.consumer, err = startAccessMutationConsumer(ctx, srv.jsConn, handlerService)
+	srv.consumer, err = startAccessMutation(
+		accessMutationEnabled(),
+		func() error { return startMaxDeliveryAdvisorySubscription(ctx, srv.natsConn, srv.jsConn) },
+		func() (accessMutationConsumeContext, error) {
+			return startAccessMutationConsumer(ctx, srv.jsConn, handlerService)
+		},
+	)
 	if err != nil {
-		return fmt.Errorf("error starting access mutation consumer: %w", err)
+		return err
 	}
 
 	// All subscriptions and consumers are registered — the service can now

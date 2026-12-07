@@ -311,6 +311,11 @@ func stopAccessMutationConsumer(
 	cancel context.CancelFunc,
 	deadline time.Time,
 ) {
+	if consumer == nil {
+		// ACCESS_MUTATION_ENABLED=false: no consumer was started.
+		cancel()
+		return
+	}
 	consumer.Stop()
 
 	grace := accessMutationShutdownGrace

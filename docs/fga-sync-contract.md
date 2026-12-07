@@ -66,6 +66,15 @@ replicas are running, `ErrConsumerDeleted` closes the affected `Consume()` loop;
 fga-sync keeps unrelated handlers available and retries creation/binding every
 two seconds until local consumption restarts.
 
+lfx-v2-indexer-service can attach to the same durable consumer with identical
+settings, so the one-pending-message order holds across both services while
+they are attached. fga-sync stops creating and consuming the durable, and stops
+subscribing to its max-delivery advisory, when `ACCESS_MUTATION_ENABLED=false`
+(Helm: `application.accessMutation.enabled`). Turn it off only after the
+indexer consumes the durable in that environment, and turn it back on before
+turning the indexer's consumer off. The stream and the `fga-sync-cache` bucket
+stay in this chart until fga-sync is retired.
+
 Max-delivery advisories received by a connected replica increment
 `sync_max_deliver_exhausted` and are enriched from the retained stream message.
 Phase 1 uses a best-effort core advisory subscription; external platform

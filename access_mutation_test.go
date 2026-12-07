@@ -347,6 +347,12 @@ func TestProcessAccessMutationMessageAcksCacheInvalidationWarning(t *testing.T) 
 	assert.Equal(t, int64(1), syncAck.Value()-before)
 }
 
+func TestStopAccessMutationConsumerWithoutConsumer(t *testing.T) {
+	cancelCalls := 0
+	stopAccessMutationConsumer(nil, func() { cancelCalls++ }, time.Now().Add(time.Minute))
+	assert.Equal(t, 1, cancelCalls, "shutdown with ACCESS_MUTATION_ENABLED=false must still cancel the shared context")
+}
+
 func TestStopAccessMutationConsumerAwaitsInFlightAttemptWithinGrace(t *testing.T) {
 	restoreGrace := setAccessMutationShutdownGrace(time.Minute)
 	defer restoreGrace()

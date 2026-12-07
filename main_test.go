@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -221,6 +222,81 @@ func TestAccessCheckEnabled(t *testing.T) {
 		t.Run(tt.value, func(t *testing.T) {
 			t.Setenv(accessCheckEnvVar, tt.value)
 			assert.Equal(t, tt.want, accessCheckEnabled())
+		})
+	}
+}
+
+func TestAccessMutationEnabled(t *testing.T) {
+	tests := []struct {
+		value string
+		want  bool
+	}{
+		{"", true},
+		{"true", true},
+		{"1", true},
+		{"false", false},
+		{"FALSE", false},
+		{"0", false},
+		{"maybe", true},
+		{"off", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			t.Setenv(accessMutationEnvVar, tt.value)
+			assert.Equal(t, tt.want, accessMutationEnabled())
+		})
+	}
+}
+
+func TestStartAccessMutationFollowsFlag(t *testing.T) {
+	started := &testAccessMutationConsumeContext{closed: make(chan struct{}), events: &[]string{}}
+	startErr := errors.New("boom")
+
+	tests := []struct {
+		name         string
+		enabled      bool
+		advisoryErr  error
+		consumerErr  error
+		wantCalls    []string
+		wantConsumer accessMutationConsumeContext
+		wantErr      string
+	}{
+		{name: "off starts nothing", enabled: false, wantCalls: nil},
+		{name: "on starts advisory then consumer", enabled: true,
+			wantCalls: []string{"advisory", "consumer"}, wantConsumer: started},
+		{name: "advisory failure stops startup", enabled: true, advisoryErr: startErr,
+			wantCalls: []string{"advisory"}, wantErr: "error starting max-delivery advisory subscription: boom"},
+		{name: "consumer failure stops startup", enabled: true, consumerErr: startErr,
+			wantCalls: []string{"advisory", "consumer"}, wantErr: "error starting access mutation consumer: boom"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+			consumer, err := startAccessMutation(tt.enabled,
+				func() error {
+					calls = append(calls, "advisory")
+					return tt.advisoryErr
+				},
+				func() (accessMutationConsumeContext, error) {
+					calls = append(calls, "consumer")
+					if tt.consumerErr != nil {
+						return nil, tt.consumerErr
+					}
+					return started, nil
+				},
+			)
+			assert.Equal(t, tt.wantCalls, calls)
+			if tt.wantErr != "" {
+				assert.EqualError(t, err, tt.wantErr)
+				assert.Nil(t, consumer)
+				return
+			}
+			assert.NoError(t, err)
+			if tt.wantConsumer == nil {
+				assert.Nil(t, consumer)
+			} else {
+				assert.Same(t, tt.wantConsumer, consumer)
+			}
 		})
 	}
 }
