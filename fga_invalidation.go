@@ -127,7 +127,8 @@ const (
 	// its authorization model at startup.
 	globalReasonModelAnnounce = "model_announce"
 	// globalReasonRedelivery is the flush after a redelivered access mutation
-	// succeeds, in case another consumer applied it without invalidating.
+	// succeeds or is rejected, in case another consumer applied it without
+	// invalidating.
 	globalReasonRedelivery = "redelivery"
 )
 
