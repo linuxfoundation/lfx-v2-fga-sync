@@ -356,6 +356,16 @@ func processAccessMutationMessage(
 	defer cancel()
 
 	err := dispatchAccessMutation(msgCtx, handlerService, newJetStreamNatsMsg(message))
+	if err == nil || isTerminalValidationError(err) {
+		if invErr := invalidateAfterRedelivery(msgCtx, handlerService.fgaService, message); invErr != nil {
+			if err != nil {
+				// %v, not %w: a wrapped terminal error would still terminate
+				// the message, but a failed flush must leave it for redelivery.
+				invErr = fmt.Errorf("%w; the message was also rejected: %v", invErr, err)
+			}
+			err = invErr
+		}
+	}
 	if err != nil {
 		recordAccessMutationError(msgCtx, err)
 	}
@@ -368,6 +378,26 @@ func processAccessMutationMessage(
 		syncTransientAttempts.Add(1)
 		logAccessMutationFailure(msgCtx, message, "transient", err)
 	}
+}
+
+// invalidateAfterRedelivery writes the global cache marker after a
+// redelivered message succeeds or is rejected. lfx-v2-indexer-service
+// consumes the same durable consumer: it may have written the tuples on an
+// earlier delivery and failed to invalidate, so this delivery finds nothing
+// to write and would otherwise settle it with cached grants still live. A
+// first delivery has no earlier attempt, so it is not flushed; unknown
+// metadata is treated as a redelivery. A failed marker write leaves the
+// message for redelivery.
+func invalidateAfterRedelivery(ctx context.Context, fga FgaService, message accessMutationMessage) error {
+	if metadata, err := message.Metadata(); err == nil && metadata != nil && metadata.NumDelivered <= 1 {
+		return nil
+	}
+	invCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), invalidationFallbackTimeout)
+	defer cancel()
+	if err := fga.cache.applyInvalidation(invCtx, globalPlanFor(globalReasonRedelivery)); err != nil {
+		return fmt.Errorf("cache invalidation after redelivery failed: %w", err)
+	}
+	return nil
 }
 
 // dispatchAccessMutation routes a message to its handler by subject.

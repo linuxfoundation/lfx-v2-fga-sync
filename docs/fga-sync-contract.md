@@ -75,6 +75,12 @@ indexer consumes the durable in that environment, and turn it back on before
 turning the indexer's consumer off. The stream and the `fga-sync-cache` bucket
 stay in this chart until fga-sync is retired.
 
+A redelivered message that succeeds or is rejected also writes the global
+invalidation marker, even when it had nothing to write: the indexer consumes the same
+durable and may have applied it on an earlier delivery without invalidating.
+If that marker write fails, the message is left for redelivery. First
+deliveries are not flushed.
+
 Max-delivery advisories received by a connected replica increment
 `sync_max_deliver_exhausted` and are enriched from the retained stream message.
 Phase 1 uses a best-effort core advisory subscription; external platform
