@@ -64,6 +64,8 @@ spec:
               value: "{{ .Values.application.openfgaCheckCacheWindow }}"
             - name: ACCESS_CHECK_ENABLED
               value: "{{ .Values.application.accessCheck.enabled }}"
+            - name: ACCESS_MUTATION_ENABLED
+              value: "{{ .Values.application.accessMutation.enabled }}"
             {{- with .Values.application.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

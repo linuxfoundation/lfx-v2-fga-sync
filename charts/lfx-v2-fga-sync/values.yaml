@@ -174,6 +174,16 @@ application:
   # parses as false keeps the subscriptions.
   accessCheck:
     enabled: true
+  # accessMutation controls the durable consumer on the fga-sync-events stream
+  # (update_access, delete_access, member_put, member_remove) and its
+  # max-delivery advisory subscription. lfx-v2-indexer-service can consume the
+  # same durable consumer; set enabled to false only once the indexer has
+  # consumed it in this environment, or messages wait unapplied and are dropped
+  # after the stream's max age (24h by default). Roll back by setting it to
+  # true before turning the indexer's consumer off. Any value other than one
+  # that parses as false keeps the consumer.
+  accessMutation:
+    enabled: true
   # replicas is the number of pod replicas
   replicas: 1
   # terminationGracePeriodSeconds must exceed the worst-case shutdown budget:

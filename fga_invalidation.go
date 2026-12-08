@@ -126,6 +126,10 @@ const (
 	// globalReasonModelAnnounce is the flush a replica writes when it announces
 	// its authorization model at startup.
 	globalReasonModelAnnounce = "model_announce"
+	// globalReasonRedelivery is the flush after a redelivered access mutation
+	// succeeds or is rejected, in case another consumer applied it without
+	// invalidating.
+	globalReasonRedelivery = "redelivery"
 )
 
 // markerKind names which marker decided the invalidation cutoff for one

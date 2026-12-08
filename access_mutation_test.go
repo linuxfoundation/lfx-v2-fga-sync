@@ -347,6 +347,12 @@ func TestProcessAccessMutationMessageAcksCacheInvalidationWarning(t *testing.T) 
 	assert.Equal(t, int64(1), syncAck.Value()-before)
 }
 
+func TestStopAccessMutationConsumerWithoutConsumer(t *testing.T) {
+	cancelCalls := 0
+	stopAccessMutationConsumer(nil, func() { cancelCalls++ }, time.Now().Add(time.Minute))
+	assert.Equal(t, 1, cancelCalls, "shutdown with ACCESS_MUTATION_ENABLED=false must still cancel the shared context")
+}
+
 func TestStopAccessMutationConsumerAwaitsInFlightAttemptWithinGrace(t *testing.T) {
 	restoreGrace := setAccessMutationShutdownGrace(time.Minute)
 	defer restoreGrace()
@@ -900,5 +906,58 @@ func TestAccessMutationConsumerManagerStopsDuringRecovery(t *testing.T) {
 	case call := <-factory.calls:
 		t.Fatalf("unexpected recreation call %d after stop", call)
 	default:
+	}
+}
+
+// TestProcessAccessMutationMessageRedeliveryInvalidates covers a message the
+// indexer applied on an earlier delivery without invalidating: this delivery
+// writes nothing, so only the redelivery flush clears the cached grants.
+func TestProcessAccessMutationMessageRedeliveryInvalidates(t *testing.T) {
+	const deleteBody = `{"object_type":"committee","operation":"delete_access","data":{"uid":"resource-1"}}`
+	tests := []struct {
+		name          string
+		payload       string
+		numDelivered  uint64
+		metadataErr   error
+		readErr       error
+		kvErr         error
+		wantMarker    bool
+		wantAckCalls  int
+		wantTermCalls int
+		wantTransient int64
+	}{
+		{name: "first delivery is not flushed", payload: deleteBody, numDelivered: 1, wantAckCalls: 1},
+		{name: "redelivery is flushed", payload: deleteBody, numDelivered: 2, wantMarker: true, wantAckCalls: 1},
+		{name: "unknown metadata is flushed", payload: deleteBody, metadataErr: assert.AnError, wantMarker: true, wantAckCalls: 1},
+		{name: "rejected redelivery is flushed", payload: `{`, numDelivered: 2, wantMarker: true, wantTermCalls: 1},
+		{name: "failed redelivery is not flushed", payload: deleteBody, numDelivered: 2, readErr: assert.AnError, wantTransient: 1},
+		{name: "failed flush leaves the redelivery unsettled", payload: deleteBody, numDelivered: 2, kvErr: assert.AnError, wantTransient: 1},
+		{name: "failed flush leaves a rejected redelivery unsettled", payload: `{`, numDelivered: 2, kvErr: assert.AnError, wantTransient: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service := setupService()
+			service.fgaService.store.client.(*MockFgaClient).
+				On("Read", mock.Anything, mock.Anything, client.ClientReadOptions{}).
+				Return(&client.ClientReadResponse{}, tt.readErr)
+			kv := service.fgaService.cache.bucket.(*MockKeyValue)
+			kv.SetError(tt.kvErr)
+			message := &testAccessMutationMessage{
+				data:        []byte(tt.payload),
+				subject:     constants.GenericDeleteAccessSubject,
+				metadata:    &jetstream.MsgMetadata{NumDelivered: tt.numDelivered},
+				metadataErr: tt.metadataErr,
+			}
+			transientBefore := syncTransientAttempts.Value()
+
+			processAccessMutationMessage(context.Background(), service, message)
+
+			kv.SetError(nil)
+			_, err := kv.Get(context.Background(), globalInvalidationKey)
+			assert.Equal(t, tt.wantMarker, err == nil, "invalidation marker written")
+			assert.Equal(t, tt.wantAckCalls, message.ackCalls)
+			assert.Equal(t, tt.wantTermCalls, message.termCalls)
+			assert.Equal(t, tt.wantTransient, syncTransientAttempts.Value()-transientBefore)
+		})
 	}
 }
